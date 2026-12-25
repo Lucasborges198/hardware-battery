@@ -163,3 +163,44 @@ fn config_ranges() {
     c.poll_interval_seconds = 301;
     assert!(c.validate().is_err());
 }
+
+#[test]
+fn alert_full_requires_observed_charge_transition() {
+    let mut p = AlertPolicy::default();
+    let cfg = AppConfig::default();
+    let mut r = BatteryReading {
+        id: "full".into(),
+        presence: Presence::Connected,
+        level: BatteryLevel::Exact(100),
+        charge: ChargeState::FullOnPower,
+        observed_at_ms: 0,
+    };
+    assert!(p.evaluate(&r, "Pad", &cfg).is_empty());
+    r.charge = ChargeState::Charging;
+    r.level = BatteryLevel::Exact(99);
+    assert!(p.evaluate(&r, "Pad", &cfg).is_empty());
+    r.level = BatteryLevel::Exact(100);
+    assert_eq!(p.evaluate(&r, "Pad", &cfg).len(), 1);
+    assert!(p.evaluate(&r, "Pad", &cfg).is_empty());
+}
+
+#[test]
+fn approximate_alert_uses_band_text() {
+    let mut p = AlertPolicy::default();
+    let r = BatteryReading {
+        id: "x".into(),
+        presence: Presence::Connected,
+        level: BatteryLevel::Band {
+            min: 11,
+            max: 20,
+            display: 15,
+        },
+        charge: ChargeState::OnBattery,
+        observed_at_ms: 0,
+    };
+    let messages = p.evaluate(&r, "Pad", &AppConfig::default());
+    assert_eq!(
+        messages[0].body,
+        "Pad está com bateria baixa (~15%). Conecte para carregar."
+    );
+}

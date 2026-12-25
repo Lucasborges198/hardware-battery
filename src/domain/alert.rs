@@ -13,6 +13,7 @@ struct State {
     low_latched: bool,
     full_latched: bool,
     was_connected: bool,
+    seen_incomplete_charge: bool,
 }
 #[derive(Default)]
 pub struct AlertPolicy {
@@ -28,53 +29,60 @@ impl AlertPolicy {
         let s = self.states.entry(reading.id.clone()).or_default();
         if reading.presence != Presence::Connected {
             s.was_connected = false;
-            s.low_latched = false;
-            s.full_latched = false;
             return vec![];
         }
-        if !s.was_connected {
-            s.low_latched = false;
-            s.full_latched = false;
-            s.was_connected = true;
-        }
-        let mut out = vec![];
+        let first = !s.was_connected;
+        s.was_connected = true;
         let pct = reading.level.display_percent();
-        if let Some(n) = pct {
-            if n > cfg.low_battery_percent.saturating_add(5) {
-                s.low_latched = false;
-            }
-            if cfg.low_battery_enabled
-                && n <= cfg.low_battery_percent
-                && reading.charge == ChargeState::OnBattery
-                && !s.low_latched
-            {
-                let body = match reading.level {
-                    BatteryLevel::Exact(v) => {
-                        format!("{name} está com {v}% de bateria. Conecte para carregar.")
-                    }
-                    BatteryLevel::Band { display, .. } => format!(
-                        "{name} está com bateria baixa (~{display}%). Conecte para carregar."
-                    ),
-                    _ => String::new(),
-                };
-                out.push(AlertMessage {
-                    title: format!("Bateria baixa · {name}"),
-                    body,
-                });
-                s.low_latched = true;
-            }
+        let confirmed_recharge = match reading.level {
+            BatteryLevel::Exact(n) => n > cfg.low_battery_percent.saturating_add(5),
+            BatteryLevel::Band { min, .. } => min > cfg.low_battery_percent.saturating_add(5),
+            BatteryLevel::Unavailable => false,
+        };
+        if confirmed_recharge && reading.charge == ChargeState::OnBattery {
+            s.low_latched = false;
+        }
+        let eligible_low = match reading.level {
+            BatteryLevel::Exact(n) => n <= cfg.low_battery_percent,
+            BatteryLevel::Band { display, .. } => display <= cfg.low_battery_percent,
+            BatteryLevel::Unavailable => false,
+        };
+        let mut out = Vec::new();
+        if cfg.low_battery_enabled
+            && eligible_low
+            && reading.charge == ChargeState::OnBattery
+            && !s.low_latched
+        {
+            let body = match reading.level {
+                BatteryLevel::Exact(n) => {
+                    format!("{name} está com {n}% de bateria. Conecte para carregar.")
+                }
+                BatteryLevel::Band { display, .. } => {
+                    format!("{name} está com bateria baixa (~{display}%). Conecte para carregar.")
+                }
+                BatteryLevel::Unavailable => String::new(),
+            };
+            out.push(AlertMessage {
+                title: format!("Bateria baixa · {name}"),
+                body,
+            });
+            s.low_latched = true;
         }
         let full = reading.charge == ChargeState::FullOnPower
             || (pct == Some(100) && reading.charge == ChargeState::Charging);
-        if cfg.full_battery_enabled && full && !s.full_latched {
+        let incomplete = reading.charge == ChargeState::Charging && pct != Some(100);
+        if incomplete {
+            s.seen_incomplete_charge = true;
+            s.full_latched = false;
+        }
+        if cfg.full_battery_enabled && full && !first && s.seen_incomplete_charge && !s.full_latched
+        {
             out.push(AlertMessage {
                 title: format!("Carga completa · {name}"),
                 body: format!("{name} atingiu 100% de bateria. Já pode desconectar o cabo."),
             });
             s.full_latched = true;
-        }
-        if !full {
-            s.full_latched = false;
+            s.seen_incomplete_charge = false;
         }
         out
     }

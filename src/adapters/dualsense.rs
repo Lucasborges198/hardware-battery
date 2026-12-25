@@ -82,8 +82,120 @@ fn decode_status(s: u8) -> Result<(BatteryLevel, ChargeState), DualSenseError> {
                 display: min + 5,
             }
         }
-        10 => BatteryLevel::Exact(100),
         _ => return Err(DualSenseError::Level),
     };
     Ok((level, charge))
+}
+
+pub struct DualSenseAdapter<T> {
+    pub hid: T,
+    pub feature05_enabled: bool,
+    feature05_tried: std::collections::HashSet<String>,
+    feature05_cache: std::collections::HashMap<String, (BatteryLevel, ChargeState)>,
+}
+impl<T> DualSenseAdapter<T> {
+    pub fn new(hid: T, feature05_enabled: bool) -> Self {
+        Self {
+            hid,
+            feature05_enabled,
+            feature05_tried: Default::default(),
+            feature05_cache: Default::default(),
+        }
+    }
+}
+#[allow(clippy::possible_missing_else)]
+impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for DualSenseAdapter<T> {
+    fn poll(&mut self, ctx: crate::ports::PollContext) -> crate::ports::SourceBatch {
+        use crate::{
+            domain::{
+                battery::{BatteryLevel, BatteryReading, ChargeState, Presence},
+                device::{DeviceDescriptor, DeviceKind, IdentityConfidence, Transport},
+            },
+            ports::{Discovery, SourceBatch},
+        };
+        let interfaces = match self.hid.enumerate(ctx.deadline_ms) {
+            Ok(v) => v,
+            Err(_) => {
+                return SourceBatch {
+                    discovery: Some(Discovery::Partial),
+                    ..Default::default()
+                }
+            }
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut b = SourceBatch {
+            discovery: Some(Discovery::Complete),
+            ..Default::default()
+        };
+        for i in interfaces
+            .into_iter()
+            .filter(|i| i.vid == 0x054c && matches!(i.pid, 0x0ce6 | 0x0df2))
+        {
+            seen.insert(i.key.clone());
+            let id = format!("dualsense:{:04x}:{}", i.pid, i.key);
+            let transport = match i.transport.as_str() {
+                "Bluetooth" => Transport::Bluetooth,
+                "Usb" => Transport::Usb,
+                _ => Transport::Unknown,
+            };
+            b.devices.push(DeviceDescriptor {
+                id: id.clone(),
+                kind: DeviceKind::Gamepad,
+                default_name: "DualSense".into(),
+                identity_confidence: IdentityConfidence::Ephemeral,
+                transport,
+            });
+            let input = self.hid.read_input(&i.key, ctx.deadline_ms).ok();
+            let basic_bt = transport == Transport::Bluetooth
+                && input.as_ref().is_some_and(|r| r.0.first() == Some(&1));
+            let mut decoded = input.and_then(|r| match transport {
+                Transport::Bluetooth => {
+                    if r.0.first() == Some(&0x31) {
+                        decode_bt(&r.0).ok()
+                    } else {
+                        None
+                    }
+                }
+                Transport::Usb => {
+                    if r.0.first() == Some(&1) {
+                        decode_usb(&r.0).ok()
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            });
+            if basic_bt && self.feature05_enabled {
+                if !self.feature05_tried.contains(&i.key) {
+                    self.feature05_tried.insert(i.key.clone());
+                    if let Ok(r) = self.hid.get_feature(&i.key, 5, 41, ctx.deadline_ms) {
+                        if let Ok(v) = decode_feature05(&r.0) {
+                            self.feature05_cache.insert(i.key.clone(), v);
+                        }
+                    }
+                }
+                if decoded.is_none() {
+                    decoded = self.feature05_cache.get(&i.key).copied();
+                }
+            }
+            let (level, charge, presence) = match decoded {
+                Some((l, c)) => (l, c, Presence::Connected),
+                None => (
+                    BatteryLevel::Unavailable,
+                    ChargeState::Unknown,
+                    Presence::Unknown,
+                ),
+            };
+            b.readings.push(BatteryReading {
+                id,
+                presence,
+                level,
+                charge,
+                observed_at_ms: ctx.deadline_ms,
+            });
+        }
+        self.feature05_tried.retain(|k| seen.contains(k));
+        self.feature05_cache.retain(|k, _| seen.contains(k));
+        b
+    }
 }

@@ -20,6 +20,10 @@ impl TomlStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    #[cfg(windows)]
+    pub fn windows_default() -> Result<Self, PortError> {
+        Ok(Self::new(crate::adapters::windows::storage::config_path()?))
+    }
 }
 fn err(op: &'static str) -> PortError {
     PortError {
@@ -84,9 +88,13 @@ impl ConfigStorePort for TomlStore {
             .map_err(|_| err("verify config"))?;
         let parsed: AppConfig = toml::from_str(&verify).map_err(|_| err("verify config"))?;
         parsed.validate().map_err(|_| err("verify config"))?;
-        fs::rename(&tmp, &self.path).map_err(|_| {
+        #[cfg(windows)]
+        let promoted = crate::adapters::windows::storage::promote_temp(&tmp, &self.path);
+        #[cfg(not(windows))]
+        let promoted = fs::rename(&tmp, &self.path).map_err(|_| err("promote config"));
+        if promoted.is_err() {
             let _ = fs::remove_file(&tmp);
-            err("promote config")
-        })
+        }
+        promoted
     }
 }

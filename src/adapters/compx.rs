@@ -32,3 +32,88 @@ pub fn decode(report: &[u8]) -> Result<(BatteryLevel, ChargeState), CompXError> 
     };
     Ok((BatteryLevel::Exact(p), charge))
 }
+
+pub struct RedragonCompxAdapter<T> {
+    pub hid: T,
+}
+impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for RedragonCompxAdapter<T> {
+    fn poll(&mut self, ctx: crate::ports::PollContext) -> crate::ports::SourceBatch {
+        use crate::{
+            domain::{
+                battery::{BatteryLevel, BatteryReading, ChargeState, Presence},
+                device::{DeviceDescriptor, DeviceKind, IdentityConfidence, Transport},
+            },
+            ports::{Discovery, SourceBatch},
+        };
+        let interfaces = match self.hid.enumerate(ctx.deadline_ms) {
+            Ok(v) => v,
+            Err(_) => {
+                return SourceBatch {
+                    discovery: Some(Discovery::Partial),
+                    ..Default::default()
+                }
+            }
+        };
+        let mut batch = SourceBatch {
+            discovery: Some(Discovery::Complete),
+            ..Default::default()
+        };
+        for i in interfaces.into_iter().filter(|i| {
+            i.vid == 0x3554
+                && matches!(i.pid, 0xf54d | 0xf54f)
+                && (i.usage_page == 0xff02 || i.usage_page == 0xff03)
+        }) {
+            let id = format!("compx:{:04x}:{:04x}:{}", i.vid, i.pid, i.key);
+            let transport = if i.pid == 0xf54d {
+                Transport::Usb
+            } else {
+                Transport::Dongle
+            };
+            batch.devices.push(DeviceDescriptor {
+                id: id.clone(),
+                kind: DeviceKind::Mouse,
+                default_name: "Redragon M916-PRO-1K".into(),
+                identity_confidence: IdentityConfidence::Ephemeral,
+                transport,
+            });
+            let mut request = [0u8; 17];
+            request[0] = 0x08;
+            request[1] = 0x04;
+            match self
+                .hid
+                .query_output(&i.key, &request, ctx.deadline_ms)
+                .and_then(|r| {
+                    decode(&r.0).map_err(|_| crate::ports::PortError {
+                        kind: crate::ports::PortErrorKind::InvalidFrame,
+                        operation: "CompX decode",
+                        retryable: false,
+                    })
+                }) {
+                Ok((level, charge)) => batch.readings.push(BatteryReading {
+                    id,
+                    presence: Presence::Connected,
+                    level,
+                    charge,
+                    observed_at_ms: ctx.deadline_ms,
+                }),
+                Err(e) => {
+                    batch.readings.push(BatteryReading {
+                        id,
+                        presence: if i.pid == 0xf54f {
+                            Presence::Disconnected
+                        } else {
+                            Presence::Unknown
+                        },
+                        level: BatteryLevel::Unavailable,
+                        charge: ChargeState::Unknown,
+                        observed_at_ms: ctx.deadline_ms,
+                    });
+                    if e.retryable {
+                        batch.discovery = Some(Discovery::Partial)
+                    }
+                }
+            }
+        }
+        batch
+    }
+}

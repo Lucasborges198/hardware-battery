@@ -1,6 +1,7 @@
 use crate::ports::{HidInterface, HidTransportPort, PortError, PortErrorKind, Report};
 use std::{
-    mem::size_of,
+    collections::HashMap,
+    mem::{size_of, zeroed},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
@@ -11,41 +12,146 @@ use windows_sys::Win32::{
             SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
         },
         HumanInterfaceDevice::{
-            HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetPreparsedData, HidP_GetCaps,
-            GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS,
+            HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetPreparsedData,
+            HidP_GetCaps, GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS,
         },
     },
-    Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE},
+    Foundation::{
+        CloseHandle, GetLastError, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    },
+    System::{
+        SystemInformation::GetTickCount64,
+        Threading::{CreateEventW, WaitForSingleObject},
+        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
     },
 };
-pub struct WindowsHidTransport;
-fn error(op: &'static str) -> PortError {
+#[derive(Default)]
+pub struct WindowsHidTransport {
+    paths: HashMap<String, Vec<u16>>,
+}
+
+fn io_error(op: &'static str, retryable: bool) -> PortError {
     PortError {
         kind: PortErrorKind::Io,
         operation: op,
+        retryable,
+    }
+}
+fn timeout() -> PortError {
+    PortError {
+        kind: PortErrorKind::Timeout,
+        operation: "HID I/O deadline",
         retryable: true,
     }
 }
-struct DeviceInfoSet(HDEVINFO);
-impl Drop for DeviceInfoSet {
+struct InfoSet(HDEVINFO);
+impl Drop for InfoSet {
     fn drop(&mut self) {
         unsafe {
             SetupDiDestroyDeviceInfoList(self.0);
         }
     }
 }
-struct HidHandle(HANDLE);
-impl Drop for HidHandle {
+struct Handle(HANDLE);
+impl Drop for Handle {
     fn drop(&mut self) {
         unsafe {
             CloseHandle(self.0);
         }
     }
 }
+fn open(path: &[u16]) -> Result<Handle, PortError> {
+    let h = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+            null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        Err(io_error("open HID interface", true))
+    } else {
+        Ok(Handle(h))
+    }
+}
+fn remaining(deadline: u64) -> Result<u32, PortError> {
+    let now = unsafe { GetTickCount64() };
+    if deadline <= now {
+        return Err(timeout());
+    }
+    Ok((deadline - now).min(3000) as u32)
+}
+unsafe fn io(
+    handle: HANDLE,
+    buffer: &mut [u8],
+    write: bool,
+    deadline: u64,
+) -> Result<usize, PortError> {
+    let evt = CreateEventW(null(), 1, 0, null());
+    if evt.is_null() {
+        return Err(io_error("CreateEventW", true));
+    }
+    let _evt = Handle(evt);
+    let mut ov: OVERLAPPED = zeroed();
+    ov.hEvent = evt;
+    let mut transferred = 0u32;
+    let ok = if write {
+        WriteFile(
+            handle,
+            buffer.as_ptr(),
+            buffer.len().min(u32::MAX as usize) as u32,
+            &mut transferred,
+            &mut ov,
+        )
+    } else {
+        ReadFile(
+            handle,
+            buffer.as_mut_ptr(),
+            buffer.len().min(u32::MAX as usize) as u32,
+            &mut transferred,
+            &mut ov,
+        )
+    };
+    if ok == 0 && GetLastError() != ERROR_IO_PENDING {
+        return Err(io_error(if write { "WriteFile" } else { "ReadFile" }, true));
+    }
+    let wait = match remaining(deadline) {
+        Ok(ms) => WaitForSingleObject(evt, ms),
+        Err(e) => {
+            CancelIoEx(handle, &ov);
+            let mut drain = 0;
+            let _ = GetOverlappedResult(handle, &ov, &mut drain, 1);
+            return Err(e);
+        }
+    };
+    if wait == WAIT_TIMEOUT {
+        CancelIoEx(handle, &ov);
+        let mut drain = 0;
+        let _ = GetOverlappedResult(handle, &ov, &mut drain, 1);
+        return Err(timeout());
+    }
+    if wait != WAIT_OBJECT_0 {
+        CancelIoEx(handle, &ov);
+        let mut drain = 0;
+        let _ = GetOverlappedResult(handle, &ov, &mut drain, 1);
+        return Err(io_error("WaitForSingleObject", true));
+    }
+    if GetOverlappedResult(handle, &ov, &mut transferred, 0) == 0 {
+        return Err(io_error("GetOverlappedResult", true));
+    }
+    Ok(transferred as usize)
+}
 impl HidTransportPort for WindowsHidTransport {
-    fn enumerate(&mut self, _deadline_ms: u64) -> Result<Vec<HidInterface>, PortError> {
+    fn enumerate(&mut self, _deadline: u64) -> Result<Vec<HidInterface>, PortError> {
         unsafe {
             let set = SetupDiGetClassDevsW(
                 &GUID_DEVINTERFACE_HID,
@@ -54,31 +160,26 @@ impl HidTransportPort for WindowsHidTransport {
                 DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
             );
             if set == INVALID_HANDLE_VALUE as isize {
-                return Err(error("SetupDiGetClassDevsW"));
+                return Err(io_error("SetupDiGetClassDevsW", true));
             }
-            let _set = DeviceInfoSet(set);
+            let _set = InfoSet(set);
             let mut out = Vec::new();
+            let mut paths = HashMap::new();
             for index in 0..4096u32 {
-                let mut interface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
-                interface.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
-                if SetupDiEnumDeviceInterfaces(
-                    set,
-                    null(),
-                    &GUID_DEVINTERFACE_HID,
-                    index,
-                    &mut interface,
-                ) == 0
+                let mut it: SP_DEVICE_INTERFACE_DATA = zeroed();
+                it.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+                if SetupDiEnumDeviceInterfaces(set, null(), &GUID_DEVINTERFACE_HID, index, &mut it)
+                    == 0
                 {
                     if GetLastError() == 259 {
                         break;
-                    } else {
-                        continue;
                     }
+                    continue;
                 }
-                let mut required = 0u32;
+                let mut required = 0;
                 let _ = SetupDiGetDeviceInterfaceDetailW(
                     set,
-                    &interface,
+                    &it,
                     null_mut(),
                     0,
                     &mut required,
@@ -87,35 +188,34 @@ impl HidTransportPort for WindowsHidTransport {
                 if !(8..=65536).contains(&required) {
                     continue;
                 }
-                let words = (required as usize).div_ceil(4);
-                let mut aligned = vec![0u32; words];
+                let mut aligned = vec![0u32; (required as usize).div_ceil(4)];
                 let detail = aligned
                     .as_mut_ptr()
                     .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
                 (*detail).cbSize = 8;
-                let ok = SetupDiGetDeviceInterfaceDetailW(
+                if SetupDiGetDeviceInterfaceDetailW(
                     set,
-                    &interface,
+                    &it,
                     detail,
                     required,
                     &mut required,
                     null_mut(),
-                );
-                if ok == 0 {
+                ) == 0
+                {
                     continue;
                 }
-                let path_ptr = detail.cast::<u16>().add(2);
-                let max = (required as usize / 2).saturating_sub(2);
-                let mut path_len = 0;
-                while path_len < max && *path_ptr.add(path_len) != 0 {
-                    path_len += 1
+                let ptr = detail.cast::<u16>().add(2);
+                let limit = (required as usize / 2).saturating_sub(2);
+                let mut n = 0;
+                while n < limit && *ptr.add(n) != 0 {
+                    n += 1
                 }
-                let path = std::slice::from_raw_parts(path_ptr, path_len)
+                let path = std::slice::from_raw_parts(ptr, n)
                     .iter()
                     .copied()
-                    .chain(std::iter::once(0))
+                    .chain([0])
                     .collect::<Vec<_>>();
-                let handle = CreateFileW(
+                let h = CreateFileW(
                     path.as_ptr(),
                     0,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -124,19 +224,19 @@ impl HidTransportPort for WindowsHidTransport {
                     FILE_ATTRIBUTE_NORMAL,
                     null_mut(),
                 );
-                if handle == INVALID_HANDLE_VALUE {
+                if h == INVALID_HANDLE_VALUE {
                     continue;
                 }
-                let _handle = HidHandle(handle);
-                let mut attr = HIDD_ATTRIBUTES {
+                let _h = Handle(h);
+                let mut a = HIDD_ATTRIBUTES {
                     Size: size_of::<HIDD_ATTRIBUTES>() as u32,
                     ..Default::default()
                 };
-                if !HidD_GetAttributes(handle, &mut attr) {
+                if !HidD_GetAttributes(h, &mut a) {
                     continue;
                 }
-                let mut prep: isize = 0;
-                if !HidD_GetPreparsedData(handle, &mut prep) {
+                let mut prep = 0isize;
+                if !HidD_GetPreparsedData(h, &mut prep) {
                     continue;
                 }
                 let mut caps = HIDP_CAPS::default();
@@ -145,10 +245,12 @@ impl HidTransportPort for WindowsHidTransport {
                 if status < 0 {
                     continue;
                 }
+                let key = format!("hid:{:04x}:{:04x}:{}", a.VendorID, a.ProductID, index);
+                paths.insert(key.clone(), path);
                 out.push(HidInterface {
-                    key: format!("hid:{:04x}:{:04x}:{}", attr.VendorID, attr.ProductID, index),
-                    vid: attr.VendorID,
-                    pid: attr.ProductID,
+                    key,
+                    vid: a.VendorID,
+                    pid: a.ProductID,
                     usage_page: caps.UsagePage,
                     usage: caps.Usage,
                     input_len: caps.InputReportByteLength as usize,
@@ -157,39 +259,64 @@ impl HidTransportPort for WindowsHidTransport {
                     transport: "Unknown".into(),
                 });
             }
+            self.paths = paths;
             Ok(out)
         }
     }
-    fn read_input(&mut self, _key: &str, _deadline_ms: u64) -> Result<Report, PortError> {
-        Err(PortError {
-            kind: PortErrorKind::Unsupported,
-            operation: "HID input lookup not connected",
-            retryable: false,
-        })
+    fn read_input(&mut self, key: &str, deadline: u64) -> Result<Report, PortError> {
+        let path = self.paths.get(key).ok_or(PortError {
+            kind: PortErrorKind::Disconnected,
+            operation: "HID interface lookup",
+            retryable: true,
+        })?;
+        let h = open(path)?;
+        let mut buf = vec![0u8; 512];
+        let n = unsafe { io(h.0, &mut buf, false, deadline) }?;
+        buf.truncate(n);
+        Ok(Report(buf))
     }
     fn query_output(
         &mut self,
-        _key: &str,
-        _request: &[u8],
-        _deadline_ms: u64,
+        key: &str,
+        request: &[u8],
+        deadline: u64,
     ) -> Result<Report, PortError> {
-        Err(PortError {
-            kind: PortErrorKind::Unsupported,
-            operation: "HID output lookup not connected",
-            retryable: false,
-        })
+        let path = self.paths.get(key).ok_or(PortError {
+            kind: PortErrorKind::Disconnected,
+            operation: "HID interface lookup",
+            retryable: true,
+        })?;
+        let h = open(path)?;
+        let mut buf = request.to_vec();
+        unsafe { io(h.0, &mut buf, true, deadline) }?;
+        Ok(Report(buf))
     }
     fn get_feature(
         &mut self,
-        _key: &str,
-        _id: u8,
-        _len: usize,
-        _deadline_ms: u64,
+        key: &str,
+        id: u8,
+        len: usize,
+        deadline: u64,
     ) -> Result<Report, PortError> {
-        Err(PortError {
-            kind: PortErrorKind::Unsupported,
-            operation: "HID feature lookup not connected",
-            retryable: false,
-        })
+        let _ = remaining(deadline)?;
+        let path = self.paths.get(key).ok_or(PortError {
+            kind: PortErrorKind::Disconnected,
+            operation: "HID interface lookup",
+            retryable: true,
+        })?;
+        let h = open(path)?;
+        if len == 0 || len > 4096 {
+            return Err(PortError {
+                kind: PortErrorKind::InvalidFrame,
+                operation: "HID feature length",
+                retryable: false,
+            });
+        }
+        let mut report = vec![0u8; len];
+        report[0] = id;
+        if !unsafe { HidD_GetFeature(h.0, report.as_mut_ptr().cast(), len as u32) } {
+            return Err(io_error("HidD_GetFeature", true));
+        }
+        Ok(Report(report))
     }
 }

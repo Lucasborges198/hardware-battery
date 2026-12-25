@@ -111,10 +111,10 @@ pub fn project(
                 r.charge == ChargeState::Charging,
                 match r.level {
                     BatteryLevel::Exact(n) => format!("{n}%"),
-                    BatteryLevel::Band { min, display, .. } => match min {
-                        0..=10 => format!("Vazia (~{display}%)"),
-                        11..=30 => format!("Baixa (~{display}%)"),
-                        31..=70 => format!("Média (~{display}%)"),
+                    BatteryLevel::Band { display, .. } => match display {
+                        0 => format!("Vazia (~{display}%)"),
+                        1..=25 => format!("Baixa (~{display}%)"),
+                        26..=75 => format!("Média (~{display}%)"),
                         _ => format!("Cheia (~{display}%)"),
                     },
                     BatteryLevel::Unavailable => "Indisponível".into(),

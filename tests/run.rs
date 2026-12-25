@@ -704,6 +704,16 @@ fn xinput_maps_all_levels_and_keeps_multiple_slots_visible() {
             .collect::<Vec<_>>(),
         vec![Some(0), Some(20), Some(50), Some(100)]
     );
+    let view = tray_model::project(
+        &batch.readings,
+        &batch.devices,
+        &AppConfig::default(),
+        false,
+    );
+    assert!(view.lines[0].text.contains("Vazia"));
+    assert!(view.lines[1].text.contains("Baixa (~20%)"));
+    assert!(view.lines[2].text.contains("Média (~50%)"));
+    assert!(view.lines[3].text.contains("Cheia (~100%)"));
 }
 
 #[test]
@@ -1059,7 +1069,7 @@ fn tooltip_menu_and_all_band_labels_are_literal() {
         })
         .collect();
     let readings: Vec<_> = [
-        (0, 0, 10, 5),
+        (0, 0, 10, 0),
         (1, 11, 30, 20),
         (2, 31, 70, 50),
         (3, 71, 100, 100),
@@ -1078,6 +1088,6 @@ fn tooltip_menu_and_all_band_labels_are_literal() {
     })
     .collect();
     let model = tray_model::project(&readings, &devices, &AppConfig::default(), false);
-    assert_eq!(model.tooltip, "Pad 0: Vazia (~5%) · Pad 1: Baixa (~20%) (Carregando) · Pad 2: Média (~50%) · Pad 3: Cheia (~100%)");
+    assert_eq!(model.tooltip, "Pad 0: Vazia (~0%) · Pad 1: Baixa (~20%) (Carregando) · Pad 2: Média (~50%) · Pad 3: Cheia (~100%)");
     assert_eq!(model.lines[1].text, "Pad 1 · Baixa (~20%) (Carregando)");
 }

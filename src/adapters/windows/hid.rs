@@ -360,7 +360,8 @@ impl HidTransportPort for WindowsHidTransport {
         let mut out = request.to_vec();
         unsafe { io(h.0, &mut out, true, deadline) }?;
         let mut response = vec![0; 4096];
-        unsafe { io(h.0, &mut response, false, deadline) }?;
+        let n = unsafe { io(h.0, &mut response, false, deadline) }?;
+        response.truncate(n);
         Ok(Report(response))
     }
     fn get_feature(

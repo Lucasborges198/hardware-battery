@@ -172,7 +172,6 @@ fn resident() -> Result<(), i32> {
                     tray.remove();
                     stop.store(true, Ordering::Release);
                     wake.1.notify_one();
-                    tray.remove();
                     settings.close();
                     return Ok(());
                 }
@@ -187,6 +186,7 @@ fn resident() -> Result<(), i32> {
         }
         match tray::take_command() {
             Some(TrayCommand::Quit) => {
+                tray.remove();
                 stop.store(true, Ordering::Release);
                 wake.1.notify_one();
                 settings.close();

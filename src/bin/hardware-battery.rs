@@ -6,22 +6,8 @@ fn main() {
     {
         #[cfg(windows)]
         {
-            use windows_sys::Win32::{
-                Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR},
-                System::Console::{
-                    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
-                    STD_OUTPUT_HANDLE,
-                },
-            };
-            let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-            let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
-            let unredirected = unsafe {
-                GetFileType(stdout) == FILE_TYPE_CHAR && GetFileType(stderr) == FILE_TYPE_CHAR
-            };
-            if unredirected {
-                unsafe {
-                    let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-                }
+            if !ensure_probe_stdout() {
+                std::process::exit(1);
             }
             let mut hid = hardware_battery::adapters::windows::hid::WindowsHidTransport::default();
             let mut xi = hardware_battery::adapters::windows::xinput::WindowsXInputTransport;
@@ -59,6 +45,47 @@ fn main() {
         if let Err(code) = resident() {
             std::process::exit(code);
         }
+    }
+}
+
+#[cfg(windows)]
+fn ensure_probe_stdout() -> bool {
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CreateFileW, GetFileType, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN,
+            OPEN_EXISTING,
+        },
+        System::Console::{
+            AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+        },
+    };
+    unsafe fn valid(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+        !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && GetFileType(handle) != FILE_TYPE_UNKNOWN
+    }
+    unsafe {
+        let current = GetStdHandle(STD_OUTPUT_HANDLE);
+        if valid(current) {
+            return true;
+        }
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        let attached = GetStdHandle(STD_OUTPUT_HANDLE);
+        if valid(attached) {
+            return true;
+        }
+        let console_out: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        let handle = CreateFileW(
+            console_out.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        valid(handle) && SetStdHandle(STD_OUTPUT_HANDLE, handle) != 0
     }
 }
 

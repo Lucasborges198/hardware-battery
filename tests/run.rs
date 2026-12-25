@@ -80,7 +80,10 @@ fn dualsense_usb_levels_and_bad_report() {
         )
     );
     r[53] = 0x0a;
-    assert!(dualsense::decode_usb(&r).is_err());
+    assert_eq!(
+        dualsense::decode_usb(&r).unwrap().0,
+        BatteryLevel::Exact(100)
+    );
     r[0] = 2;
     assert!(dualsense::decode_usb(&r).is_err());
 }
@@ -347,6 +350,7 @@ fn approximate_alert_uses_band_text() {
 struct FakeHid {
     interfaces: Vec<HidInterface>,
     input: BTreeMap<String, Vec<u8>>,
+    input_after_feature: BTreeMap<String, Vec<u8>>,
     output: BTreeMap<String, Vec<u8>>,
     feature: Vec<u8>,
     feature_calls: usize,
@@ -367,6 +371,11 @@ impl HidTransportPort for FakeHid {
         Ok(self.interfaces.clone())
     }
     fn read_input(&mut self, k: &str, _: u64) -> Result<Report, PortError> {
+        if self.feature_calls > 0 {
+            if let Some(v) = self.input_after_feature.get(k) {
+                return Ok(Report(v.clone()));
+            }
+        }
         self.input.get(k).cloned().map(Report).ok_or(PortError {
             kind: PortErrorKind::Disconnected,
             operation: "fake read",
@@ -410,8 +419,8 @@ fn hid_i(key: &str, vid: u16, pid: u16, transport: &str) -> HidInterface {
         key: key.into(),
         vid,
         pid,
-        usage_page: 0xff02,
-        usage: 1,
+        usage_page: if vid == 0x054c { 0x0001 } else { 0xff02 },
+        usage: if vid == 0x054c { 0x0005 } else { 1 },
         input_len: 64,
         output_len: 64,
         feature_len: 41,
@@ -514,12 +523,17 @@ fn dualsense_bt_feature05_only_on_basic_input_once_per_connection() {
     basic[0] = 1;
     let mut feature = vec![0; 41];
     feature[0] = 5;
-    feature[6] = 3;
+    feature[6] = 0;
     put_crc(&mut feature, 0xa3, 37);
-    assert!(dualsense::decode_feature05(&feature).is_ok());
+    assert_eq!(dualsense::decode_feature05(&feature), Ok(()));
+    let mut full_input = vec![0; 78];
+    full_input[0] = 0x31;
+    full_input[54] = 0x0a;
+    put_crc(&mut full_input, 0xa1, 74);
     let h = FakeHid {
         interfaces: vec![hid_i("bt", 0x054c, 0x0ce6, "Bluetooth")],
         input: BTreeMap::from([("bt".into(), basic)]),
+        input_after_feature: BTreeMap::from([("bt".into(), full_input)]),
         feature,
         ..Default::default()
     };
@@ -530,14 +544,8 @@ fn dualsense_bt_feature05_only_on_basic_input_once_per_connection() {
             generation: n,
         });
         assert_eq!(a.hid.feature_calls, 1);
-        assert_eq!(
-            b.readings[0].level,
-            BatteryLevel::Band {
-                min: 30,
-                max: 39,
-                display: 35
-            }
-        );
+        assert_eq!(b.readings[0].level, BatteryLevel::Exact(100));
+        assert_eq!(b.readings[0].presence, Presence::Connected);
     }
     assert_eq!(a.hid.feature_calls, 1);
 }
@@ -557,12 +565,86 @@ fn dualsense_feature05_disabled_never_queries_and_unavailable_nibbles_rejected()
     });
     assert_eq!(a.hid.feature_calls, 0);
     assert_eq!(b.readings[0].level, BatteryLevel::Unavailable);
+    assert_eq!(b.readings[0].presence, Presence::Connected);
     for nib in 0x0a..=0x0f {
         let mut r = vec![0; 64];
         r[0] = 1;
         r[53] = nib;
-        assert!(dualsense::decode_usb(&r).is_err());
+        if nib == 0x0a {
+            assert_eq!(
+                dualsense::decode_usb(&r).unwrap().0,
+                BatteryLevel::Exact(100)
+            );
+        } else {
+            assert!(dualsense::decode_usb(&r).is_err());
+        }
     }
+}
+
+#[test]
+fn dualsense_full_charge_and_anomalous_status_are_safe() {
+    let mut normal = vec![0; 78];
+    normal[0] = 0x31;
+    normal[54] = 0x2a;
+    put_crc(&mut normal, 0xa1, 74);
+    assert_eq!(
+        dualsense::decode_bt(&normal).unwrap(),
+        (BatteryLevel::Exact(100), ChargeState::FullOnPower)
+    );
+    let reading = BatteryReading {
+        id: "ds".into(),
+        presence: Presence::Connected,
+        level: BatteryLevel::Exact(100),
+        charge: ChargeState::FullOnPower,
+        observed_at_ms: 0,
+    };
+    let mut alerts = AlertPolicy::default();
+    let cfg = AppConfig::default();
+    alerts.evaluate(
+        &BatteryReading {
+            charge: ChargeState::Charging,
+            level: BatteryLevel::Exact(99),
+            ..reading.clone()
+        },
+        "DualSense",
+        &cfg,
+    );
+    assert_eq!(
+        alerts.evaluate(&reading, "DualSense", &cfg)[0].title,
+        "Carga completa · DualSense"
+    );
+    let mut bad = normal;
+    bad[54] = 0xa5;
+    put_crc(&mut bad, 0xa1, 74);
+    assert_eq!(
+        dualsense::decode_bt(&bad).unwrap(),
+        (BatteryLevel::Unavailable, ChargeState::Unknown)
+    );
+}
+
+#[test]
+fn dualsense_rejects_non_gamepad_collection_and_keeps_basic_presence() {
+    let mut non_gamepad = hid_i("other", 0x054c, 0x0ce6, "Bluetooth");
+    non_gamepad.usage_page = 0xff00;
+    let mut basic = vec![0; 64];
+    basic[0] = 1;
+    let mut adapter = dualsense::DualSenseAdapter::new(
+        FakeHid {
+            interfaces: vec![non_gamepad, hid_i("gamepad", 0x054c, 0x0ce6, "Bluetooth")],
+            input: BTreeMap::from([("gamepad".into(), basic)]),
+            ..Default::default()
+        },
+        true,
+    );
+    let batch = adapter.poll(PollContext {
+        deadline_ms: 1,
+        generation: 1,
+    });
+    assert_eq!(batch.devices.len(), 1);
+    assert_eq!(batch.devices[0].id, "dualsense:0ce6:gamepad");
+    assert_eq!(batch.readings[0].presence, Presence::Connected);
+    assert_eq!(batch.readings[0].level, BatteryLevel::Unavailable);
+    assert_eq!(adapter.hid.feature_calls, 1);
 }
 #[test]
 fn probe_output_lists_only_sanitized_hid_metadata_and_xinput_slots() {

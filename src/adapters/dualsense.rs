@@ -45,7 +45,7 @@ pub fn decode_bt(report: &[u8]) -> Result<(BatteryLevel, ChargeState), DualSense
     }
     decode_status(report[54])
 }
-pub fn decode_feature05(report: &[u8]) -> Result<(BatteryLevel, ChargeState), DualSenseError> {
+pub fn decode_feature05(report: &[u8]) -> Result<(), DualSenseError> {
     if report.len() < 41 {
         return Err(DualSenseError::Length);
     }
@@ -63,15 +63,16 @@ pub fn decode_feature05(report: &[u8]) -> Result<(BatteryLevel, ChargeState), Du
     if crc32(&data) != expected {
         return Err(DualSenseError::Crc);
     }
-    decode_status(report[6])
+    Ok(())
 }
 fn decode_status(s: u8) -> Result<(BatteryLevel, ChargeState), DualSenseError> {
     let nib = s & 15;
-    let charge = match s >> 4 {
+    let high = s >> 4;
+    let charge = match high {
         0 => ChargeState::OnBattery,
         1 => ChargeState::Charging,
         2 => ChargeState::FullOnPower,
-        _ => ChargeState::Unknown,
+        _ => return Ok((BatteryLevel::Unavailable, ChargeState::Unknown)),
     };
     let level = match nib {
         0..=9 => {
@@ -82,6 +83,7 @@ fn decode_status(s: u8) -> Result<(BatteryLevel, ChargeState), DualSenseError> {
                 display: min + 5,
             }
         }
+        10 => BatteryLevel::Exact(100),
         _ => return Err(DualSenseError::Level),
     };
     Ok((level, charge))
@@ -91,7 +93,7 @@ pub struct DualSenseAdapter<T> {
     pub hid: T,
     pub feature05_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     feature05_tried: std::collections::HashSet<String>,
-    feature05_cache: std::collections::HashMap<String, (BatteryLevel, ChargeState)>,
+    feature05_ready: std::collections::HashSet<String>,
 }
 impl<T> DualSenseAdapter<T> {
     pub fn new(hid: T, feature05_enabled: bool) -> Self {
@@ -101,7 +103,7 @@ impl<T> DualSenseAdapter<T> {
                 feature05_enabled,
             )),
             feature05_tried: Default::default(),
-            feature05_cache: Default::default(),
+            feature05_ready: Default::default(),
         }
     }
     pub fn feature05_control(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
@@ -132,10 +134,12 @@ impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for DualS
             discovery: Some(Discovery::Complete),
             ..Default::default()
         };
-        for i in interfaces
-            .into_iter()
-            .filter(|i| i.vid == 0x054c && matches!(i.pid, 0x0ce6 | 0x0df2))
-        {
+        for i in interfaces.into_iter().filter(|i| {
+            i.vid == 0x054c
+                && matches!(i.pid, 0x0ce6 | 0x0df2)
+                && i.usage_page == 0x0001
+                && i.usage == 0x0005
+        }) {
             seen.insert(i.key.clone());
             let id = format!("dualsense:{:04x}:{}", i.pid, i.key);
             let transport = match i.transport.as_str() {
@@ -150,7 +154,7 @@ impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for DualS
                 identity_confidence: IdentityConfidence::Ephemeral,
                 transport,
             });
-            let input = self.hid.read_input(&i.key, ctx.deadline_ms).ok();
+            let mut input = self.hid.read_input(&i.key, ctx.deadline_ms).ok();
             let basic_bt = transport == Transport::Bluetooth
                 && input.as_ref().is_some_and(|r| r.0.first() == Some(&1));
             let mut decoded = input.and_then(|r| match transport {
@@ -178,13 +182,18 @@ impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for DualS
                 if !self.feature05_tried.contains(&i.key) {
                     self.feature05_tried.insert(i.key.clone());
                     if let Ok(r) = self.hid.get_feature(&i.key, 5, 41, ctx.deadline_ms) {
-                        if let Ok(v) = decode_feature05(&r.0) {
-                            self.feature05_cache.insert(i.key.clone(), v);
+                        if decode_feature05(&r.0).is_ok() {
+                            self.feature05_ready.insert(i.key.clone());
                         }
                     }
                 }
-                if decoded.is_none() {
-                    decoded = self.feature05_cache.get(&i.key).copied();
+                if self.feature05_ready.contains(&i.key) {
+                    input = self.hid.read_input(&i.key, ctx.deadline_ms).ok();
+                    decoded = input.and_then(|r| {
+                        (r.0.first() == Some(&0x31))
+                            .then(|| decode_bt(&r.0).ok())
+                            .flatten()
+                    });
                 }
             }
             let (level, charge, presence) = match decoded {
@@ -192,7 +201,7 @@ impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for DualS
                 None => (
                     BatteryLevel::Unavailable,
                     ChargeState::Unknown,
-                    Presence::Unknown,
+                    Presence::Connected,
                 ),
             };
             b.readings.push(BatteryReading {
@@ -204,7 +213,7 @@ impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for DualS
             });
         }
         self.feature05_tried.retain(|k| seen.contains(k));
-        self.feature05_cache.retain(|k, _| seen.contains(k));
+        self.feature05_ready.retain(|k| seen.contains(k));
         b
     }
 }

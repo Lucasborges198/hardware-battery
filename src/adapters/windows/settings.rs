@@ -124,6 +124,9 @@ impl Win32Settings {
             return;
         }
         self.base = cfg.clone();
+        for id in self.base.known_devices.keys() {
+            self.base.device_aliases.entry(id.clone()).or_default();
+        }
         for d in devices {
             self.base.device_aliases.entry(d.id.clone()).or_default();
         }
@@ -288,12 +291,13 @@ impl Win32Settings {
                 if y > 340 {
                     break;
                 }
-                let label = if id.chars().count() > 35 {
-                    format!("{}…", id.chars().take(34).collect::<String>())
-                } else {
-                    id.clone()
-                };
-                control(self.hwnd, "STATIC", &label, 0, 18, y, 260, 22, 0);
+                let default_name = self
+                    .base
+                    .known_devices
+                    .get(id)
+                    .map(|d| d.default_name.as_str())
+                    .unwrap_or("Dispositivo");
+                control(self.hwnd, "STATIC", default_name, 0, 18, y, 260, 22, 0);
                 let edit = control(self.hwnd, "EDIT", alias, WS_BORDER, 280, y - 2, 200, 24, 0);
                 aliases.push((id.clone(), edit));
                 y += 28

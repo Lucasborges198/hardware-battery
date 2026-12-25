@@ -63,7 +63,7 @@ impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for Redra
                 && matches!(i.pid, 0xf54d | 0xf54f)
                 && (i.usage_page == 0xff02 || i.usage_page == 0xff03)
         }) {
-            let id = format!("compx:{:04x}:{:04x}:{}", i.vid, i.pid, i.key);
+            let id = format!("compx:{:04x}:{:04x}:{}", i.vid, i.pid, i.stable_id);
             let transport = if i.pid == 0xf54d {
                 Transport::Usb
             } else {
@@ -73,7 +73,7 @@ impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for Redra
                 id: id.clone(),
                 kind: DeviceKind::Mouse,
                 default_name: "Redragon M916-PRO-1K".into(),
-                identity_confidence: IdentityConfidence::Ephemeral,
+                identity_confidence: IdentityConfidence::Stable,
                 transport,
             });
             let mut request = [0u8; 17];

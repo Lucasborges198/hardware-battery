@@ -42,6 +42,7 @@ pub trait DeviceSourcePort: Send {
 #[derive(Clone, Debug)]
 pub struct HidInterface {
     pub key: String,
+    pub stable_id: String,
     pub vid: u16,
     pub pid: u16,
     pub usage_page: u16,

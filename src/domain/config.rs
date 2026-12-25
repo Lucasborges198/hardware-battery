@@ -1,4 +1,10 @@
+use crate::domain::device::DeviceKind;
 use serde::{Deserialize, Serialize};
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KnownDevice {
+    pub kind: DeviceKind,
+    pub default_name: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -13,6 +19,8 @@ pub struct AppConfig {
     #[serde(rename = "start_with_windows")]
     pub autostart: bool,
     pub device_aliases: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub known_devices: std::collections::BTreeMap<String, KnownDevice>,
     pub dualsense_bt_feature05_enabled: bool,
 }
 impl Default for AppConfig {
@@ -25,6 +33,7 @@ impl Default for AppConfig {
             poll_interval_seconds: 60,
             autostart: false,
             device_aliases: Default::default(),
+            known_devices: Default::default(),
             dualsense_bt_feature05_enabled: true,
         }
     }

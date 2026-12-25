@@ -233,9 +233,13 @@ fn resident() -> Result<(), i32> {
                     .set_enabled_with_config(enabled, || store.save(&next))
                     .is_ok()
                 {
+                    let confirmed = autostart.status().unwrap_or(enabled);
+                    next.autostart = confirmed;
                     cfg = next;
                     interval_seconds.store(cfg.poll_interval_seconds as u64, Ordering::Release);
                     feature05_setting.store(cfg.dualsense_bt_feature05_enabled, Ordering::Release);
+                    let model = tray_model::project(&readings, &devices, &cfg, confirmed);
+                    let _ = tray.render(&model);
                 }
             }
             None => {}
@@ -246,6 +250,24 @@ fn resident() -> Result<(), i32> {
             for b in batches {
                 devices.extend(b.devices);
                 readings.extend(b.readings);
+            }
+            let mut known_changed = false;
+            for device in &devices {
+                let known = hardware_battery::domain::config::KnownDevice {
+                    kind: device.kind,
+                    default_name: device.default_name.clone(),
+                };
+                if cfg.known_devices.get(&device.id) != Some(&known) {
+                    cfg.known_devices.insert(device.id.clone(), known);
+                    known_changed = true;
+                }
+                if !cfg.device_aliases.contains_key(&device.id) {
+                    cfg.device_aliases.insert(device.id.clone(), String::new());
+                    known_changed = true;
+                }
+            }
+            if known_changed {
+                let _ = store.save(&cfg);
             }
             for reading in &readings {
                 if let Some(device) = devices.iter().find(|d| d.id == reading.id) {

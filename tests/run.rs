@@ -175,6 +175,12 @@ fn config_ranges() {
 }
 
 #[test]
+fn legacy_config_without_known_devices_loads_with_empty_map() {
+    let cfg: AppConfig = toml::from_str("schema_version = 1\n").unwrap();
+    assert!(cfg.known_devices.is_empty());
+}
+
+#[test]
 fn alert_full_requires_observed_charge_transition() {
     let mut p = AlertPolicy::default();
     let cfg = AppConfig::default();
@@ -417,6 +423,7 @@ impl XInputTransportPort for FakeX {
 fn hid_i(key: &str, vid: u16, pid: u16, transport: &str) -> HidInterface {
     HidInterface {
         key: key.into(),
+        stable_id: format!("stable-{vid:04x}-{pid:04x}-{key}"),
         vid,
         pid,
         usage_page: if vid == 0x054c { 0x0001 } else { 0xff02 },
@@ -641,7 +648,10 @@ fn dualsense_rejects_non_gamepad_collection_and_keeps_basic_presence() {
         generation: 1,
     });
     assert_eq!(batch.devices.len(), 1);
-    assert_eq!(batch.devices[0].id, "dualsense:0ce6:gamepad");
+    assert_eq!(
+        batch.devices[0].id,
+        "dualsense:0ce6:stable-054c-0ce6-gamepad"
+    );
     assert_eq!(batch.readings[0].presence, Presence::Connected);
     assert_eq!(batch.readings[0].level, BatteryLevel::Unavailable);
     assert_eq!(adapter.hid.feature_calls, 1);
@@ -753,6 +763,13 @@ fn config_store_roundtrip_and_corrupt_file_is_reported_without_overwrite() {
     let mut cfg = AppConfig::default();
     cfg.device_aliases
         .insert("stable-id".into(), "Alias".into());
+    cfg.known_devices.insert(
+        "stable-id".into(),
+        hardware_battery::domain::config::KnownDevice {
+            kind: DeviceKind::Gamepad,
+            default_name: "DualSense".into(),
+        },
+    );
     cfg.dualsense_bt_feature05_enabled = false;
     store.save(&cfg).unwrap();
     assert_eq!(store.load().unwrap(), cfg);
@@ -760,6 +777,51 @@ fn config_store_roundtrip_and_corrupt_file_is_reported_without_overwrite() {
     assert!(store.load().is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken = [\n");
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn hid_order_changes_do_not_change_domain_identity_or_alert_latch() {
+    let mut h1 = FakeHid {
+        interfaces: vec![hid_i("ordinal-zero", 0x3554, 0xf54d, "Usb")],
+        ..Default::default()
+    };
+    h1.interfaces[0].stable_id = "hid-persistent-token".into();
+    h1.output.insert("ordinal-zero".into(), compx_frame(20));
+    let mut h2 = FakeHid {
+        interfaces: vec![hid_i("ordinal-seven", 0x3554, 0xf54d, "Usb")],
+        ..Default::default()
+    };
+    h2.interfaces[0].stable_id = "hid-persistent-token".into();
+    h2.output.insert("ordinal-seven".into(), compx_frame(20));
+    let context = PollContext {
+        deadline_ms: 100,
+        generation: 1,
+    };
+    let first = compx::RedragonCompxAdapter { hid: h1 }.poll(context);
+    let second = compx::RedragonCompxAdapter { hid: h2 }.poll(context);
+    assert_eq!(first.devices[0].id, second.devices[0].id);
+    let cfg = AppConfig {
+        device_aliases: BTreeMap::from([(first.devices[0].id.clone(), "Meu mouse".into())]),
+        ..Default::default()
+    };
+    let mut policy = AlertPolicy::default();
+    assert_eq!(
+        policy
+            .evaluate(
+                &first.readings[0],
+                cfg.alias(&first.devices[0].id, &first.devices[0].default_name),
+                &cfg
+            )
+            .len(),
+        1
+    );
+    assert!(policy
+        .evaluate(
+            &second.readings[0],
+            cfg.alias(&second.devices[0].id, &second.devices[0].default_name),
+            &cfg
+        )
+        .is_empty());
 }
 
 #[test]

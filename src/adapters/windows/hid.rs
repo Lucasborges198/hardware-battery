@@ -12,8 +12,9 @@ use windows_sys::Win32::{
             SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
         },
         HumanInterfaceDevice::{
-            HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetPreparsedData, HidP_GetCaps,
-            GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS,
+            HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetPreparsedData,
+            HidD_GetSerialNumberString, HidP_GetCaps, GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES,
+            HIDP_CAPS,
         },
     },
     Foundation::{
@@ -82,6 +83,16 @@ fn open(path: &[u16]) -> Result<Handle, PortError> {
     } else {
         Ok(Handle(h))
     }
+}
+fn stable_token(value: &[u16]) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for unit in value.iter().copied().take_while(|u| *u != 0) {
+        for byte in unit.to_le_bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("hid-{hash:016x}")
 }
 fn remaining(deadline: u64) -> Result<u32, PortError> {
     let now = unsafe { GetTickCount64() };
@@ -292,6 +303,18 @@ impl HidTransportPort for WindowsHidTransport {
                 if !HidD_GetAttributes(h, &mut a) {
                     continue;
                 }
+                let mut serial = [0u16; 256];
+                let serial_present = HidD_GetSerialNumberString(
+                    h,
+                    serial.as_mut_ptr().cast(),
+                    (serial.len() * size_of::<u16>()) as u32,
+                );
+                let stable_source = if serial_present && serial[0] != 0 {
+                    serial.as_slice()
+                } else {
+                    path.as_slice()
+                };
+                let stable_id = stable_token(stable_source);
                 let mut prep = 0isize;
                 if !HidD_GetPreparsedData(h, &mut prep) {
                     continue;
@@ -306,6 +329,7 @@ impl HidTransportPort for WindowsHidTransport {
                 paths.insert(key.clone(), path.clone());
                 out.push(HidInterface {
                     key,
+                    stable_id,
                     vid: a.VendorID,
                     pid: a.ProductID,
                     usage_page: caps.UsagePage,

@@ -141,7 +141,7 @@ impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for DualS
                 && i.usage == 0x0005
         }) {
             seen.insert(i.key.clone());
-            let id = format!("dualsense:{:04x}:{}", i.pid, i.key);
+            let id = format!("dualsense:{:04x}:{}", i.pid, i.stable_id);
             let transport = match i.transport.as_str() {
                 "Bluetooth" => Transport::Bluetooth,
                 "Usb" => Transport::Usb,
@@ -151,7 +151,7 @@ impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for DualS
                 id: id.clone(),
                 kind: DeviceKind::Gamepad,
                 default_name: "DualSense".into(),
-                identity_confidence: IdentityConfidence::Ephemeral,
+                identity_confidence: IdentityConfidence::Stable,
                 transport,
             });
             let mut input = self.hid.read_input(&i.key, ctx.deadline_ms).ok();

@@ -1,3 +1,16 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraySeverity {
+    Gray,
+    Green,
+    Yellow,
+    Red,
+}
+pub const MENU_ACTION_LABELS: [&str; 4] = [
+    "Atualizar agora",
+    "Configurações...",
+    "Iniciar com o Windows",
+    "Sair",
+];
 use crate::domain::{
     battery::{BatteryLevel, BatteryReading, ChargeState, Presence},
     config::AppConfig,
@@ -16,6 +29,8 @@ pub struct TrayLine {
 pub struct TrayViewModel {
     pub connected_count: usize,
     pub icon_percent: Option<u8>,
+    pub low_threshold_percent: u8,
+    pub icon_severity: TraySeverity,
     pub lines: Vec<TrayLine>,
     pub tooltip: String,
     pub autostart: bool,
@@ -36,7 +51,7 @@ pub fn project(
             let p = r.level.display_percent();
             (
                 p,
-                r.charge == ChargeState::Charging || r.charge == ChargeState::FullOnPower,
+                r.charge == ChargeState::Charging,
                 match r.level {
                     BatteryLevel::Exact(n) => format!("{n}%"),
                     BatteryLevel::Band { display, .. } => format!("Média (~{display}%)"),
@@ -63,6 +78,36 @@ pub fn project(
         .filter(|x| x.connected)
         .filter_map(|x| x.percent)
         .min();
+    let severities = readings
+        .iter()
+        .filter(|r| r.presence == Presence::Connected)
+        .filter_map(|r| match r.level {
+            BatteryLevel::Exact(v) => Some(if v <= cfg.low_battery_percent {
+                TraySeverity::Red
+            } else if v <= 50 {
+                TraySeverity::Yellow
+            } else {
+                TraySeverity::Green
+            }),
+            BatteryLevel::Band { min, max, .. } => Some(if min <= cfg.low_battery_percent {
+                TraySeverity::Red
+            } else if max > cfg.low_battery_percent && min <= 50 {
+                TraySeverity::Yellow
+            } else {
+                TraySeverity::Green
+            }),
+            BatteryLevel::Unavailable => None,
+        })
+        .collect::<Vec<_>>();
+    let icon_severity = if severities.is_empty() {
+        TraySeverity::Gray
+    } else if severities.contains(&TraySeverity::Red) {
+        TraySeverity::Red
+    } else if severities.contains(&TraySeverity::Yellow) {
+        TraySeverity::Yellow
+    } else {
+        TraySeverity::Green
+    };
     let tooltip = if n == 0 {
         "Hardware Battery · Nenhum dispositivo conectado".into()
     } else {
@@ -76,6 +121,8 @@ pub fn project(
     TrayViewModel {
         connected_count: n,
         icon_percent: min,
+        low_threshold_percent: cfg.low_battery_percent,
+        icon_severity,
         lines,
         tooltip,
         autostart,

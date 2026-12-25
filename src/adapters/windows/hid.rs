@@ -12,8 +12,8 @@ use windows_sys::Win32::{
             SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
         },
         HumanInterfaceDevice::{
-            HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetPreparsedData,
-            HidP_GetCaps, GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS,
+            HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetPreparsedData, HidP_GetCaps,
+            GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS,
         },
     },
     Foundation::{
@@ -27,7 +27,7 @@ use windows_sys::Win32::{
     System::{
         SystemInformation::GetTickCount64,
         Threading::{CreateEventW, WaitForSingleObject},
-        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+        IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED},
     },
 };
 #[derive(Default)]
@@ -150,6 +150,63 @@ unsafe fn io(
     }
     Ok(transferred as usize)
 }
+unsafe fn get_feature_io(
+    handle: HANDLE,
+    report: &mut [u8],
+    deadline: u64,
+) -> Result<(), PortError> {
+    const IOCTL_HID_GET_FEATURE: u32 = (0x0b << 16) | (100 << 2) | 2;
+    let evt = CreateEventW(null(), 1, 0, null());
+    if evt.is_null() {
+        return Err(io_error("CreateEventW feature", true));
+    }
+    let _evt = Handle(evt);
+    let mut ov: OVERLAPPED = zeroed();
+    ov.hEvent = evt;
+    let mut transferred = 0u32;
+    let ok = DeviceIoControl(
+        handle,
+        IOCTL_HID_GET_FEATURE,
+        null(),
+        0,
+        report.as_mut_ptr().cast(),
+        report.len() as u32,
+        &mut transferred,
+        &mut ov,
+    );
+    if ok == 0 && GetLastError() != ERROR_IO_PENDING {
+        return Err(io_error("DeviceIoControl HID feature", true));
+    }
+    let wait = match remaining(deadline) {
+        Ok(ms) => WaitForSingleObject(evt, ms),
+        Err(e) => {
+            CancelIoEx(handle, &ov);
+            let mut n = 0;
+            let _ = GetOverlappedResult(handle, &ov, &mut n, 1);
+            return Err(e);
+        }
+    };
+    if wait == WAIT_TIMEOUT {
+        CancelIoEx(handle, &ov);
+        let mut n = 0;
+        let _ = GetOverlappedResult(handle, &ov, &mut n, 1);
+        return Err(timeout());
+    }
+    if wait != WAIT_OBJECT_0 {
+        CancelIoEx(handle, &ov);
+        let mut n = 0;
+        let _ = GetOverlappedResult(handle, &ov, &mut n, 1);
+        return Err(io_error("WaitForSingleObject feature", true));
+    }
+    if GetOverlappedResult(handle, &ov, &mut transferred, 0) == 0 {
+        return Err(io_error("GetOverlappedResult feature", true));
+    }
+    if transferred as usize > report.len() {
+        return Err(io_error("HID feature result length", false));
+    }
+    Ok(())
+}
+
 impl HidTransportPort for WindowsHidTransport {
     fn enumerate(&mut self, _deadline: u64) -> Result<Vec<HidInterface>, PortError> {
         unsafe {
@@ -314,8 +371,8 @@ impl HidTransportPort for WindowsHidTransport {
         }
         let mut report = vec![0u8; len];
         report[0] = id;
-        if !unsafe { HidD_GetFeature(h.0, report.as_mut_ptr().cast(), len as u32) } {
-            return Err(io_error("HidD_GetFeature", true));
+        unsafe {
+            get_feature_io(h.0, &mut report, deadline)?;
         }
         Ok(Report(report))
     }

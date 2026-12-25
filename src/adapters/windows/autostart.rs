@@ -106,6 +106,54 @@ impl WindowsAutostart {
             .collect::<Vec<_>>();
         Ok(Some(String::from_utf16_lossy(&words)))
     }
+    fn write_raw(value: Option<&str>) -> Result<(), PortError> {
+        let key = Self::open(true)?;
+        let name = wide(VALUE);
+        if let Some(value) = value {
+            let mut data = value
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            let rc = unsafe {
+                RegSetValueExW(
+                    key.0,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_mut_ptr(),
+                    data.len() as u32,
+                )
+            };
+            if rc != 0 {
+                return Err(err("restore autostart registry value"));
+            }
+        } else {
+            let rc = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
+            if rc != 0 && rc != ERROR_FILE_NOT_FOUND {
+                return Err(err("restore autostart registry value"));
+            }
+        }
+        if Self::read()?.as_deref() != value {
+            return Err(err("verify autostart compensation"));
+        }
+        Ok(())
+    }
+    pub fn set_enabled_with_config<F>(&mut self, enabled: bool, save: F) -> Result<(), PortError>
+    where
+        F: FnOnce() -> Result<(), PortError>,
+    {
+        let before = Self::read()?;
+        self.set_enabled(enabled)?;
+        let written = Self::read()?;
+        if let Err(error) = save() {
+            if Self::read()? == written {
+                Self::write_raw(before.as_deref())?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 impl AutostartPort for WindowsAutostart {
     fn status(&self) -> Result<bool, PortError> {

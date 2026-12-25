@@ -405,3 +405,126 @@ fn probe_output_lists_only_sanitized_hid_metadata_and_xinput_slots() {
     assert!(s.contains("XInput slot 4"));
     assert!(!s.contains("private-path-secret"));
 }
+
+#[test]
+fn icon_color_threshold_boundaries_and_ten_plus_are_stable() {
+    use icon::{color_for, IconColor};
+    assert_eq!(color_for(None, 20), IconColor::Gray);
+    assert_eq!(color_for(Some(5), 5), IconColor::Red);
+    assert_eq!(color_for(Some(20), 20), IconColor::Red);
+    assert_eq!(color_for(Some(21), 20), IconColor::Yellow);
+    assert_eq!(color_for(Some(50), 20), IconColor::Yellow);
+    assert_eq!(color_for(Some(51), 20), IconColor::Green);
+    for count in [0, 1, 2, 3, 10, 99] {
+        let a = icon::render(16, count, IconColor::Green, false);
+        assert_eq!(a.rgba.len(), 16 * 16 * 4);
+        assert!(a.rgba.iter().any(|x| *x != 0));
+    }
+}
+
+#[test]
+fn notification_utf16_truncation_keeps_surrogate_pairs_and_caps_units() {
+    let value = format!("{}🪫{}", "a".repeat(126), "z".repeat(10));
+    let units = hardware_battery::adapters::notification_text::truncate_utf16(&value, 127);
+    assert!(units.len() <= 127);
+    assert!(!units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)));
+    assert_eq!(String::from_utf16(&units).unwrap(), "a".repeat(126));
+}
+
+#[test]
+fn config_store_roundtrip_and_corrupt_file_is_reported_without_overwrite() {
+    let root = std::env::temp_dir().join(format!(
+        "hb-test-{}-{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("config.toml");
+    let mut store = hardware_battery::adapters::toml_store::TomlStore::new(&path);
+    let mut cfg = AppConfig::default();
+    cfg.device_aliases
+        .insert("stable-id".into(), "Alias".into());
+    cfg.dualsense_bt_feature05_enabled = false;
+    store.save(&cfg).unwrap();
+    assert_eq!(store.load().unwrap(), cfg);
+    std::fs::write(&path, "broken = [\n").unwrap();
+    assert!(store.load().is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken = [\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn menu_actions_keep_the_approved_order_and_pt_br_text() {
+    assert_eq!(
+        hardware_battery::application::tray_model::MENU_ACTION_LABELS,
+        [
+            "Atualizar agora",
+            "Configurações...",
+            "Iniciar com o Windows",
+            "Sair"
+        ]
+    );
+}
+
+#[test]
+fn tray_severity_uses_band_edges_and_all_threshold_boundaries() {
+    use hardware_battery::application::tray_model::TraySeverity as S;
+    let mut cfg = AppConfig::default();
+    let reading = |level| BatteryReading {
+        id: "d".into(),
+        presence: Presence::Connected,
+        level,
+        charge: ChargeState::OnBattery,
+        observed_at_ms: 0,
+    };
+    for (threshold, level, want) in [
+        (5, BatteryLevel::Exact(5), S::Red),
+        (20, BatteryLevel::Exact(20), S::Red),
+        (50, BatteryLevel::Exact(50), S::Red),
+        (20, BatteryLevel::Exact(21), S::Yellow),
+        (50, BatteryLevel::Exact(51), S::Green),
+        (
+            20,
+            BatteryLevel::Band {
+                min: 20,
+                max: 29,
+                display: 25,
+            },
+            S::Red,
+        ),
+        (
+            20,
+            BatteryLevel::Band {
+                min: 21,
+                max: 30,
+                display: 25,
+            },
+            S::Yellow,
+        ),
+        (
+            50,
+            BatteryLevel::Band {
+                min: 51,
+                max: 60,
+                display: 55,
+            },
+            S::Green,
+        ),
+        (20, BatteryLevel::Unavailable, S::Gray),
+    ] {
+        cfg.low_battery_percent = threshold;
+        let m = tray_model::project(
+            &[reading(level)],
+            &[DeviceDescriptor {
+                id: "d".into(),
+                kind: DeviceKind::Mouse,
+                default_name: "Mouse".into(),
+                identity_confidence: IdentityConfidence::Stable,
+                transport: Transport::Usb,
+            }],
+            &cfg,
+            false,
+        );
+        assert_eq!(m.icon_severity, want);
+    }
+}

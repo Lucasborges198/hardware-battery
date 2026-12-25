@@ -23,6 +23,14 @@ const DIGITS: [[u8; 5]; 10] = [
     [7, 5, 7, 5, 7],
     [7, 5, 7, 1, 7],
 ];
+pub fn color_for(percent: Option<u8>, threshold: u8) -> IconColor {
+    match percent {
+        None => IconColor::Gray,
+        Some(n) if n <= threshold => IconColor::Red,
+        Some(n) if n <= 50 => IconColor::Yellow,
+        Some(_) => IconColor::Green,
+    }
+}
 pub fn render(size: u32, count: usize, color: IconColor, charging: bool) -> Raster {
     let n = size.clamp(16, 32);
     let mut rgba = vec![0; n as usize * n as usize * 4];

@@ -89,7 +89,7 @@ fn decode_status(s: u8) -> Result<(BatteryLevel, ChargeState), DualSenseError> {
 
 pub struct DualSenseAdapter<T> {
     pub hid: T,
-    pub feature05_enabled: bool,
+    pub feature05_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     feature05_tried: std::collections::HashSet<String>,
     feature05_cache: std::collections::HashMap<String, (BatteryLevel, ChargeState)>,
 }
@@ -97,10 +97,15 @@ impl<T> DualSenseAdapter<T> {
     pub fn new(hid: T, feature05_enabled: bool) -> Self {
         Self {
             hid,
-            feature05_enabled,
+            feature05_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                feature05_enabled,
+            )),
             feature05_tried: Default::default(),
             feature05_cache: Default::default(),
         }
+    }
+    pub fn feature05_control(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.feature05_enabled.clone()
     }
 }
 #[allow(clippy::possible_missing_else)]
@@ -165,7 +170,11 @@ impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for DualS
                 }
                 _ => None,
             });
-            if basic_bt && self.feature05_enabled {
+            if basic_bt
+                && self
+                    .feature05_enabled
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
                 if !self.feature05_tried.contains(&i.key) {
                     self.feature05_tried.insert(i.key.clone());
                     if let Ok(r) = self.hid.get_feature(&i.key, 5, 41, ctx.deadline_ms) {

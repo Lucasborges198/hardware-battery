@@ -1,8 +1,12 @@
 # Hardware Battery v0.1
 
-Aplicativo de bandeja para Windows 10/11 x86-64, com core Rust portátil organizado em domain/application/ports/adapters.
+Aplicativo nativo para a bandeja do Windows 10/11 x86-64 que mostra bateria de controles e mouse compatíveis. A v0.1 inclui suporte a Redragon M916-PRO-1K (CompX), 8BitDo Ultimate 2 via XInput e Sony DualSense USB/Bluetooth. Dispositivos XInput genéricos também aparecem identificados pelo slot.
 
-> Estado de desenvolvimento: esta árvore contém a base de domínio, projeção de bandeja e decoders em teste; a enumeração de metadados HID e a consulta XInput usam APIs Windows, mas ainda faltam I/O HID, composição real, bandeja, janela de configuração, notificações e autostart. Não usar como release.
+## Uso
+
+Execute `hardware-battery.exe` para abrir o aplicativo residente na bandeja. O comando `hardware-battery.exe --probe` faz uma sondagem segura dos dispositivos HID e slots XInput e imprime metadados sem expor caminhos ou números de série. O código de saída é `0` para sondagem completa, `1` para resultado parcial/erro e `2` para argumentos inválidos.
+
+As configurações do usuário ficam em `%APPDATA%\hardware-battery\config.toml`. O menu da bandeja permite atualizar, abrir configurações, alternar a inicialização com o Windows e sair.
 
 ## Desenvolvimento
 
@@ -13,5 +17,3 @@ cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
-
-`--probe` e a aplicação de bandeja ainda não estão conectados à composição nativa.

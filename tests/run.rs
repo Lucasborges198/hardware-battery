@@ -192,6 +192,137 @@ fn alert_full_requires_observed_charge_transition() {
 }
 
 #[test]
+fn low_battery_hysteresis_requires_strictly_more_than_five_points() {
+    let cfg = AppConfig::default();
+    let mut policy = AlertPolicy::default();
+    let mut r = BatteryReading {
+        id: "h".into(),
+        presence: Presence::Connected,
+        level: BatteryLevel::Exact(21),
+        charge: ChargeState::OnBattery,
+        observed_at_ms: 0,
+    };
+    assert!(policy.evaluate(&r, "Pad", &cfg).is_empty());
+    let mut alerts = 0;
+    for n in [20, 19, 25, 20] {
+        r.level = BatteryLevel::Exact(n);
+        alerts += policy.evaluate(&r, "Pad", &cfg).len();
+    }
+    assert_eq!(alerts, 1);
+    r.level = BatteryLevel::Exact(26);
+    assert!(policy.evaluate(&r, "Pad", &cfg).is_empty());
+    r.level = BatteryLevel::Exact(20);
+    assert_eq!(policy.evaluate(&r, "Pad", &cfg).len(), 1);
+
+    let mut cfg50 = cfg.clone();
+    cfg50.low_battery_percent = 50;
+    let mut p50 = AlertPolicy::default();
+    let mut r50 = BatteryReading {
+        id: "fifty".into(),
+        presence: Presence::Connected,
+        level: BatteryLevel::Exact(50),
+        charge: ChargeState::OnBattery,
+        observed_at_ms: 0,
+    };
+    assert_eq!(p50.evaluate(&r50, "Pad", &cfg50).len(), 1);
+    r50.level = BatteryLevel::Exact(56);
+    assert!(p50.evaluate(&r50, "Pad", &cfg50).is_empty());
+    r50.level = BatteryLevel::Exact(50);
+    assert_eq!(p50.evaluate(&r50, "Pad", &cfg50).len(), 1);
+}
+
+#[test]
+fn xinput_hysteresis_rearms_on_medium_but_not_disconnect_and_charge_edges_are_safe() {
+    let cfg = AppConfig::default();
+    let mut p = AlertPolicy::default();
+    let make = |id: &str, level, charge, presence| BatteryReading {
+        id: id.into(),
+        presence,
+        level,
+        charge,
+        observed_at_ms: 0,
+    };
+    let low = BatteryLevel::Band {
+        min: 1,
+        max: 25,
+        display: 20,
+    };
+    let medium = BatteryLevel::Band {
+        min: 26,
+        max: 75,
+        display: 50,
+    };
+    assert_eq!(
+        p.evaluate(
+            &make("x", low, ChargeState::OnBattery, Presence::Connected),
+            "Pad",
+            &cfg
+        )
+        .len(),
+        1
+    );
+    assert!(p
+        .evaluate(
+            &make("x", medium, ChargeState::OnBattery, Presence::Connected),
+            "Pad",
+            &cfg
+        )
+        .is_empty());
+    assert_eq!(
+        p.evaluate(
+            &make("x", low, ChargeState::OnBattery, Presence::Connected),
+            "Pad",
+            &cfg
+        )
+        .len(),
+        1
+    );
+    assert!(p
+        .evaluate(
+            &make(
+                "x",
+                BatteryLevel::Unavailable,
+                ChargeState::Unknown,
+                Presence::Disconnected
+            ),
+            "Pad",
+            &cfg
+        )
+        .is_empty());
+    assert!(p
+        .evaluate(
+            &make("x", low, ChargeState::OnBattery, Presence::Connected),
+            "Pad",
+            &cfg
+        )
+        .is_empty());
+    assert!(p
+        .evaluate(
+            &make(
+                "charging",
+                BatteryLevel::Exact(15),
+                ChargeState::Charging,
+                Presence::Connected
+            ),
+            "Pad",
+            &cfg
+        )
+        .is_empty());
+    let full = BatteryLevel::Band {
+        min: 76,
+        max: 100,
+        display: 100,
+    };
+    assert!(p
+        .evaluate(
+            &make("full", full, ChargeState::OnBattery, Presence::Connected),
+            "Pad",
+            &cfg
+        )
+        .is_empty());
+}
+
+#[test]
 fn approximate_alert_uses_band_text() {
     let mut p = AlertPolicy::default();
     let r = BatteryReading {
@@ -342,6 +473,30 @@ fn xinput_adapter_labels_8bitdo_and_wired_without_fake_percent() {
     assert_eq!(b.readings[0].level, BatteryLevel::Unavailable);
     assert_eq!(b.readings[0].charge, ChargeState::WiredUnknown);
 }
+#[test]
+fn two_xinput_slots_with_8bitdo_hid_keep_generic_slot_names() {
+    let mut adapter = xinput::EightBitDoAdapter {
+        hid: FakeHid {
+            interfaces: vec![hid_i("8bitdo", 0x2dc8, 0x6001, "Usb")],
+            ..Default::default()
+        },
+        xinput: FakeX([
+            XInputBattery::Wired,
+            XInputBattery::Wired,
+            XInputBattery::Disconnected,
+            XInputBattery::Disconnected,
+        ]),
+    };
+    let batch = adapter.poll(PollContext {
+        deadline_ms: 1,
+        generation: 1,
+    });
+    assert_eq!(batch.devices.len(), 2);
+    assert!(batch
+        .devices
+        .iter()
+        .all(|d| d.default_name.starts_with("Controle XInput ")));
+}
 fn put_crc(report: &mut [u8], prefix: u8, at: usize) {
     let mut c = !0u32;
     for b in std::iter::once(&prefix).chain(report[..at].iter()) {
@@ -441,12 +596,66 @@ fn icon_color_threshold_boundaries_and_ten_plus_are_stable() {
 }
 
 #[test]
+fn icon_pole_is_drawn_and_charge_marker_stays_outside_center_digit() {
+    let plain = icon::render(16, 8, icon::IconColor::Green, false);
+    let charging = icon::render(16, 8, icon::IconColor::Green, true);
+    let pixel = |r: &icon::Raster, x: usize, y: usize| {
+        let i = (y * r.width as usize + x) * 4;
+        [r.rgba[i], r.rgba[i + 1], r.rgba[i + 2], r.rgba[i + 3]]
+    };
+    assert_eq!(pixel(&plain, 13, 8), [35, 190, 80, 255]);
+    for y in 5..=10 {
+        for x in 4..=11 {
+            assert_eq!(
+                pixel(&plain, x, y),
+                pixel(&charging, x, y),
+                "digit/frame overlap at {x},{y}"
+            );
+        }
+    }
+    assert_ne!(pixel(&plain, 1, 1), pixel(&charging, 1, 1));
+}
+
+#[test]
+fn band_icon_severity_uses_display_percent() {
+    let cfg = AppConfig {
+        low_battery_percent: 20,
+        ..Default::default()
+    };
+    let d = DeviceDescriptor {
+        id: "ds".into(),
+        kind: DeviceKind::Gamepad,
+        default_name: "DualSense".into(),
+        identity_confidence: IdentityConfidence::Stable,
+        transport: Transport::Bluetooth,
+    };
+    let r = BatteryReading {
+        id: "ds".into(),
+        presence: Presence::Connected,
+        level: BatteryLevel::Band {
+            min: 11,
+            max: 30,
+            display: 25,
+        },
+        charge: ChargeState::OnBattery,
+        observed_at_ms: 0,
+    };
+    assert_eq!(
+        tray_model::project(&[r], &[d], &cfg, false).icon_severity,
+        tray_model::TraySeverity::Yellow
+    );
+}
+
+#[test]
 fn notification_utf16_truncation_keeps_surrogate_pairs_and_caps_units() {
     let value = format!("{}🪫{}", "a".repeat(126), "z".repeat(10));
     let units = hardware_battery::adapters::notification_text::truncate_utf16(&value, 127);
     assert!(units.len() <= 127);
     assert!(!units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)));
-    assert_eq!(String::from_utf16(&units).unwrap(), "a".repeat(126));
+    assert_eq!(
+        String::from_utf16(&units).unwrap(),
+        format!("{}…", "a".repeat(126))
+    );
 }
 
 #[test]
@@ -508,7 +717,7 @@ fn tray_severity_uses_band_edges_and_all_threshold_boundaries() {
                 max: 29,
                 display: 25,
             },
-            S::Red,
+            S::Yellow,
         ),
         (
             20,

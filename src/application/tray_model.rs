@@ -151,9 +151,9 @@ pub fn project(
             } else {
                 TraySeverity::Green
             }),
-            BatteryLevel::Band { min, max, .. } => Some(if min <= cfg.low_battery_percent {
+            BatteryLevel::Band { display, .. } => Some(if display <= cfg.low_battery_percent {
                 TraySeverity::Red
-            } else if max > cfg.low_battery_percent && min <= 50 {
+            } else if display <= 50 {
                 TraySeverity::Yellow
             } else {
                 TraySeverity::Green

@@ -81,31 +81,34 @@ impl<H: crate::ports::HidTransportPort, X: crate::ports::XInputTransportPort>
             discovery: Some(Discovery::Complete),
             ..Default::default()
         };
+        let mut active = Vec::new();
         for slot in 0..4 {
             match self.xinput.battery(slot, ctx.deadline_ms) {
-                Ok(raw) => {
-                    let (id, presence, level, charge) = decode_slot(slot, raw);
-                    if presence == crate::domain::battery::Presence::Disconnected {
-                        continue;
-                    }
-                    let name = slot_default_name(slot, known);
-                    b.devices.push(DeviceDescriptor {
-                        id: id.clone(),
-                        kind: DeviceKind::Gamepad,
-                        default_name: name,
-                        identity_confidence: IdentityConfidence::Ephemeral,
-                        transport: Transport::Unknown,
-                    });
-                    b.readings.push(BatteryReading {
-                        id,
-                        presence,
-                        level,
-                        charge,
-                        observed_at_ms: ctx.deadline_ms,
-                    });
-                }
+                Ok(crate::ports::XInputBattery::Disconnected) => {}
+                Ok(raw) => active.push((slot, raw)),
                 Err(_) => b.discovery = Some(Discovery::Partial),
             }
+        }
+        let use_8bitdo_name = known && active.len() == 1;
+        for (slot, raw) in active {
+            let (id, presence, level, charge) = decode_slot(slot, raw);
+            if presence == crate::domain::battery::Presence::Disconnected {
+                continue;
+            }
+            b.devices.push(DeviceDescriptor {
+                id: id.clone(),
+                kind: DeviceKind::Gamepad,
+                default_name: slot_default_name(slot, use_8bitdo_name),
+                identity_confidence: IdentityConfidence::Ephemeral,
+                transport: Transport::Unknown,
+            });
+            b.readings.push(BatteryReading {
+                id,
+                presence,
+                level,
+                charge,
+                observed_at_ms: ctx.deadline_ms,
+            });
         }
         b
     }

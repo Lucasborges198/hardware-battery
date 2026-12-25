@@ -42,16 +42,14 @@ pub fn render(size: u32, count: usize, color: IconColor, charging: bool) -> Rast
     };
     let w = n as usize;
     for y in 5..n.saturating_sub(4) as usize {
-        for x in 2..n.saturating_sub(3) as usize {
-            if y == 5
-                || y == n as usize - 5
-                || x == 2
-                || x == w - 4
-                || ((x == w - 3) && y > n as usize / 3 && y < n as usize * 2 / 3)
-            {
+        for x in 2..n.saturating_sub(2) as usize {
+            if y == 5 || y == n as usize - 5 || x == 2 || x == w - 4 {
                 pixel(&mut rgba, w, x, y, c)
             }
         }
+    }
+    for y in n as usize / 3..=(n as usize * 2 / 3).max(n as usize / 3) {
+        pixel(&mut rgba, w, w - 3, y, c);
     }
     let s = count.to_string();
     let scale = if s.len() > 1 { 1 } else { 2 };
@@ -85,8 +83,8 @@ pub fn render(size: u32, count: usize, color: IconColor, charging: bool) -> Rast
         }
     }
     if charging {
-        for y in 7..10.min(n as usize) {
-            for x in n as usize - 8..n as usize - 5 {
+        for y in 1..=2.min(n as usize - 1) {
+            for x in 1..=2.min(n as usize - 1) {
                 pixel(&mut rgba, w, x, y, [255, 255, 255, 255]);
             }
         }

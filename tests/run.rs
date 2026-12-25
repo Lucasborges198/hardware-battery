@@ -220,6 +220,7 @@ struct FakeHid {
     feature: Vec<u8>,
     feature_calls: usize,
     output_calls: usize,
+    last_request: Vec<u8>,
     output_retryable_error: bool,
     enumerate_error: bool,
 }
@@ -241,8 +242,9 @@ impl HidTransportPort for FakeHid {
             retryable: false,
         })
     }
-    fn query_output(&mut self, k: &str, _: &[u8], _: u64) -> Result<Report, PortError> {
+    fn query_output(&mut self, k: &str, request: &[u8], _: u64) -> Result<Report, PortError> {
         self.output_calls += 1;
+        self.last_request = request.to_vec();
         if self.output_retryable_error {
             return Err(PortError {
                 kind: PortErrorKind::Timeout,
@@ -1025,4 +1027,57 @@ fn probe_cli_classifies_invalid_arguments_for_exit_two() {
         LaunchMode::Invalid
     );
     assert_eq!(classify_args(&["unknown".into()]), LaunchMode::Invalid);
+}
+
+#[test]
+fn compx_request_has_expected_checksum_byte() {
+    let mut h = FakeHid {
+        interfaces: vec![hid_i("cable", 0x3554, 0xf54d, "Usb")],
+        ..Default::default()
+    };
+    h.output.insert("cable".into(), compx_frame(44));
+    let mut a = compx::RedragonCompxAdapter { hid: h };
+    let _ = a.poll(PollContext {
+        deadline_ms: 250,
+        generation: 1,
+    });
+    let req = &a.hid.last_request;
+    assert_eq!(req.len(), 17);
+    assert_eq!((req[0], req[1], req[16]), (0x08, 0x04, 0x49));
+    assert_eq!(req.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)), 0x55);
+}
+
+#[test]
+fn tooltip_menu_and_all_band_labels_are_literal() {
+    let devices: Vec<_> = (0..4)
+        .map(|i| DeviceDescriptor {
+            id: format!("d{i}"),
+            kind: DeviceKind::Gamepad,
+            default_name: format!("Pad {i}"),
+            identity_confidence: IdentityConfidence::Stable,
+            transport: Transport::Bluetooth,
+        })
+        .collect();
+    let readings: Vec<_> = [
+        (0, 0, 10, 5),
+        (1, 11, 30, 20),
+        (2, 31, 70, 50),
+        (3, 71, 100, 100),
+    ]
+    .into_iter()
+    .map(|(i, min, max, display)| BatteryReading {
+        id: format!("d{i}"),
+        presence: Presence::Connected,
+        level: BatteryLevel::Band { min, max, display },
+        charge: if i == 1 {
+            ChargeState::Charging
+        } else {
+            ChargeState::OnBattery
+        },
+        observed_at_ms: 0,
+    })
+    .collect();
+    let model = tray_model::project(&readings, &devices, &AppConfig::default(), false);
+    assert_eq!(model.tooltip, "Pad 0: Vazia (~5%) · Pad 1: Baixa (~20%) (Carregando) · Pad 2: Média (~50%) · Pad 3: Cheia (~100%)");
+    assert_eq!(model.lines[1].text, "Pad 1 · Baixa (~20%) (Carregando)");
 }

@@ -11,6 +11,63 @@ pub const MENU_ACTION_LABELS: [&str; 4] = [
     "Iniciar com o Windows",
     "Sair",
 ];
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuEntry {
+    Device(String),
+    Separator,
+    Action {
+        label: &'static str,
+        command: u32,
+        checked: bool,
+    },
+}
+pub const MENU_COMMANDS: [u32; 4] = [1001, 1002, 1003, 1004];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuCommand {
+    Refresh,
+    OpenSettings,
+    SetAutostart(bool),
+    Quit,
+}
+pub fn decode_menu_command(command: u32, autostart: bool) -> Option<MenuCommand> {
+    Some(match command {
+        1001 => MenuCommand::Refresh,
+        1002 => MenuCommand::OpenSettings,
+        1003 => MenuCommand::SetAutostart(!autostart),
+        1004 => MenuCommand::Quit,
+        _ => return None,
+    })
+}
+pub fn menu_entries(devices: &[String], autostart: bool) -> Vec<MenuEntry> {
+    let mut entries = if devices.is_empty() {
+        vec![MenuEntry::Device("Nenhum dispositivo conectado".into())]
+    } else {
+        devices.iter().cloned().map(MenuEntry::Device).collect()
+    };
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::Action {
+        label: MENU_ACTION_LABELS[0],
+        command: MENU_COMMANDS[0],
+        checked: false,
+    });
+    entries.push(MenuEntry::Action {
+        label: MENU_ACTION_LABELS[1],
+        command: MENU_COMMANDS[1],
+        checked: false,
+    });
+    entries.push(MenuEntry::Action {
+        label: MENU_ACTION_LABELS[2],
+        command: MENU_COMMANDS[2],
+        checked: autostart,
+    });
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::Action {
+        label: MENU_ACTION_LABELS[3],
+        command: MENU_COMMANDS[3],
+        checked: false,
+    });
+    entries
+}
 use crate::domain::{
     battery::{BatteryLevel, BatteryReading, ChargeState, Presence},
     config::AppConfig,

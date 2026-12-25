@@ -43,14 +43,14 @@ pub enum TrayCommand {
     Quit,
 }
 pub fn take_command() -> Option<TrayCommand> {
-    match COMMAND.swap(0, Ordering::AcqRel) {
-        CMD_REFRESH => Some(TrayCommand::Refresh),
-        CMD_SETTINGS => Some(TrayCommand::OpenSettings),
-        CMD_AUTOSTART => Some(TrayCommand::SetAutostart(
-            !MENU.lock().unwrap_or_else(|e| e.into_inner()).1,
-        )),
-        CMD_QUIT => Some(TrayCommand::Quit),
-        _ => None,
+    use crate::application::tray_model::{decode_menu_command, MenuCommand};
+    let id = COMMAND.swap(0, Ordering::AcqRel);
+    let auto = MENU.lock().unwrap_or_else(|e| e.into_inner()).1;
+    match decode_menu_command(id, auto)? {
+        MenuCommand::Refresh => Some(TrayCommand::Refresh),
+        MenuCommand::OpenSettings => Some(TrayCommand::OpenSettings),
+        MenuCommand::SetAutostart(value) => Some(TrayCommand::SetAutostart(value)),
+        MenuCommand::Quit => Some(TrayCommand::Quit),
     }
 }
 pub fn take_restore() -> bool {
@@ -94,46 +94,23 @@ unsafe fn show_menu(hwnd: HWND) {
         return;
     }
     if let Ok(guard) = MENU.lock() {
-        let devices = &guard.0;
-        let autostart = guard.1;
-        if devices.is_empty() {
-            append(
-                menu,
-                MF_STRING | MF_GRAYED,
-                "Nenhum dispositivo conectado",
-                0,
-            )
-        } else {
-            for x in devices.iter() {
-                append(menu, MF_STRING | MF_GRAYED, x, 0)
+        for entry in crate::application::tray_model::menu_entries(&guard.0, guard.1) {
+            use crate::application::tray_model::MenuEntry;
+            match entry {
+                MenuEntry::Device(label) => append(menu, MF_STRING | MF_GRAYED, &label, 0),
+                MenuEntry::Separator => {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                }
+                MenuEntry::Action {
+                    label,
+                    command,
+                    checked,
+                } => {
+                    let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
+                    append(menu, flags, label, command);
+                }
             }
         }
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        append(
-            menu,
-            MF_STRING,
-            crate::application::tray_model::MENU_ACTION_LABELS[0],
-            CMD_REFRESH,
-        );
-        append(
-            menu,
-            MF_STRING,
-            crate::application::tray_model::MENU_ACTION_LABELS[1],
-            CMD_SETTINGS,
-        );
-        append(
-            menu,
-            MF_STRING | if autostart { MF_CHECKED } else { 0 },
-            crate::application::tray_model::MENU_ACTION_LABELS[2],
-            CMD_AUTOSTART,
-        );
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        append(
-            menu,
-            MF_STRING,
-            crate::application::tray_model::MENU_ACTION_LABELS[3],
-            CMD_QUIT,
-        );
     }
     let mut pt = windows_sys::Win32::Foundation::POINT::default();
     GetCursorPos(&mut pt);

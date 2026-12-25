@@ -24,3 +24,13 @@ pub fn save_settings<S: ConfigStorePort, A: AutostartPort>(
     }
     Ok(draft)
 }
+
+pub fn resolve_settings<S: ConfigStorePort, A: AutostartPort>(
+    draft: Option<AppConfig>,
+    store: &mut S,
+    autostart: &mut A,
+) -> Result<Option<AppConfig>, PortError> {
+    draft
+        .map(|cfg| save_settings(cfg, store, autostart))
+        .transpose()
+}

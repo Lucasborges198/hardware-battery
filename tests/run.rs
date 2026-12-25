@@ -220,9 +220,18 @@ struct FakeHid {
     feature: Vec<u8>,
     feature_calls: usize,
     output_calls: usize,
+    output_retryable_error: bool,
+    enumerate_error: bool,
 }
 impl HidTransportPort for FakeHid {
     fn enumerate(&mut self, _: u64) -> Result<Vec<HidInterface>, PortError> {
+        if self.enumerate_error {
+            return Err(PortError {
+                kind: PortErrorKind::Io,
+                operation: "fake enumerate",
+                retryable: true,
+            });
+        }
         Ok(self.interfaces.clone())
     }
     fn read_input(&mut self, k: &str, _: u64) -> Result<Report, PortError> {
@@ -234,6 +243,13 @@ impl HidTransportPort for FakeHid {
     }
     fn query_output(&mut self, k: &str, _: &[u8], _: u64) -> Result<Report, PortError> {
         self.output_calls += 1;
+        if self.output_retryable_error {
+            return Err(PortError {
+                kind: PortErrorKind::Timeout,
+                operation: "fake timeout",
+                retryable: true,
+            });
+        }
         self.output.get(k).cloned().map(Report).ok_or(PortError {
             kind: PortErrorKind::Disconnected,
             operation: "fake query",
@@ -527,4 +543,486 @@ fn tray_severity_uses_band_edges_and_all_threshold_boundaries() {
         );
         assert_eq!(m.icon_severity, want);
     }
+}
+
+#[test]
+fn config_validation_covers_every_inclusive_boundary() {
+    let mut cfg = AppConfig::default();
+    for value in [5, 20, 50] {
+        cfg.low_battery_percent = value;
+        assert!(cfg.validate().is_ok());
+    }
+    for value in [4, 51] {
+        cfg.low_battery_percent = value;
+        assert!(cfg.validate().is_err());
+    }
+    cfg.low_battery_percent = 20;
+    for value in [15, 60, 300] {
+        cfg.poll_interval_seconds = value;
+        assert!(cfg.validate().is_ok());
+    }
+    for value in [14, 301] {
+        cfg.poll_interval_seconds = value;
+        assert!(cfg.validate().is_err());
+    }
+}
+
+#[test]
+fn alias_cycle_is_visible_in_tray_and_alert_and_empty_restores_default_after_reload() {
+    let d = DeviceDescriptor {
+        id: "stable:device".into(),
+        kind: DeviceKind::Mouse,
+        default_name: "Mouse padrão".into(),
+        identity_confidence: IdentityConfidence::Stable,
+        transport: Transport::Usb,
+    };
+    let r = BatteryReading {
+        id: d.id.clone(),
+        presence: Presence::Connected,
+        level: BatteryLevel::Exact(10),
+        charge: ChargeState::OnBattery,
+        observed_at_ms: 1,
+    };
+    let path = std::env::temp_dir().join(format!("hb-alias-{}.toml", std::process::id()));
+    let mut store = hardware_battery::adapters::toml_store::TomlStore::new(&path);
+    let mut cfg = AppConfig::default();
+    store.save(&cfg).unwrap();
+    assert_eq!(
+        tray_model::project(
+            std::slice::from_ref(&r),
+            std::slice::from_ref(&d),
+            &cfg,
+            false
+        )
+        .lines[0]
+            .name,
+        "Mouse padrão"
+    );
+    cfg.device_aliases
+        .insert(d.id.clone(), "Mouse custom".into());
+    store.save(&cfg).unwrap();
+    let loaded = store.load().unwrap();
+    let model = tray_model::project(
+        std::slice::from_ref(&r),
+        std::slice::from_ref(&d),
+        &loaded,
+        false,
+    );
+    assert_eq!(model.tooltip, "Mouse custom · 10%");
+    let mut alerts = AlertPolicy::default();
+    assert_eq!(
+        alerts.evaluate(&r, loaded.alias(&d.id, &d.default_name), &loaded)[0].title,
+        "Bateria baixa · Mouse custom"
+    );
+    cfg.device_aliases.insert(d.id.clone(), "   ".into());
+    if cfg
+        .device_aliases
+        .get(&d.id)
+        .is_some_and(|v| v.trim().is_empty())
+    {
+        cfg.device_aliases.remove(&d.id);
+    }
+    store.save(&cfg).unwrap();
+    let loaded = store.load().unwrap();
+    assert_eq!(
+        tray_model::project(&[r], &[d], &loaded, false).lines[0].name,
+        "Mouse padrão"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn compx_queries_only_allowlisted_interfaces_and_support_cable_plus_dongle() {
+    let h = FakeHid {
+        interfaces: vec![
+            hid_i("usb", 0x3554, 0xf54d, "Usb"),
+            hid_i("dongle", 0x3554, 0xf54f, "Dongle"),
+            hid_i("other", 0x1234, 0x5678, "Usb"),
+        ],
+        output: BTreeMap::from([
+            ("usb".into(), compx_frame(70)),
+            ("dongle".into(), compx_frame(30)),
+            ("other".into(), compx_frame(2)),
+        ]),
+        ..Default::default()
+    };
+    let mut adapter = compx::RedragonCompxAdapter { hid: h };
+    let batch = adapter.poll(PollContext {
+        deadline_ms: 250,
+        generation: 1,
+    });
+    assert_eq!(batch.readings.len(), 2);
+    assert_eq!(adapter.hid.output_calls, 2);
+    assert!(batch
+        .readings
+        .iter()
+        .any(|r| r.level == BatteryLevel::Exact(70)));
+    assert!(batch
+        .readings
+        .iter()
+        .any(|r| r.level == BatteryLevel::Exact(30)));
+}
+
+#[test]
+fn xinput_maps_all_levels_and_keeps_multiple_slots_visible() {
+    let fake = FakeX([
+        XInputBattery::Xbox {
+            kind: XInputDeviceType::Gamepad,
+            level: XInputLevel::Empty,
+        },
+        XInputBattery::Xbox {
+            kind: XInputDeviceType::Gamepad,
+            level: XInputLevel::Low,
+        },
+        XInputBattery::Xbox {
+            kind: XInputDeviceType::Gamepad,
+            level: XInputLevel::Medium,
+        },
+        XInputBattery::Xbox {
+            kind: XInputDeviceType::Gamepad,
+            level: XInputLevel::Full,
+        },
+    ]);
+    let mut adapter = xinput::EightBitDoAdapter {
+        hid: FakeHid::default(),
+        xinput: fake,
+    };
+    let batch = adapter.poll(PollContext {
+        deadline_ms: 10,
+        generation: 1,
+    });
+    assert_eq!(batch.devices.len(), 4);
+    assert_eq!(batch.devices[0].default_name, "Controle XInput 1");
+    assert_eq!(batch.devices[3].default_name, "Controle XInput 4");
+    assert_eq!(
+        batch
+            .readings
+            .iter()
+            .map(|r| r.level.display_percent())
+            .collect::<Vec<_>>(),
+        vec![Some(0), Some(20), Some(50), Some(100)]
+    );
+}
+
+#[test]
+fn dualsense_bluetooth_crc_valid_vector_and_bad_crc_are_distinguished() {
+    let mut report = vec![0; 78];
+    report[0] = 0x31;
+    report[54] = 0x15;
+    put_crc(&mut report, 0xa1, 74);
+    assert!(dualsense::decode_bt(&report).is_ok());
+    report[20] ^= 0x80;
+    assert_eq!(
+        dualsense::decode_bt(&report),
+        Err(dualsense::DualSenseError::Crc)
+    );
+}
+
+#[test]
+fn tray_pt_br_strings_and_multiple_device_separators_are_literal() {
+    let devices = vec![
+        DeviceDescriptor {
+            id: "a".into(),
+            kind: DeviceKind::Mouse,
+            default_name: "Mouse A".into(),
+            identity_confidence: IdentityConfidence::Stable,
+            transport: Transport::Usb,
+        },
+        DeviceDescriptor {
+            id: "b".into(),
+            kind: DeviceKind::Gamepad,
+            default_name: "Pad B".into(),
+            identity_confidence: IdentityConfidence::Stable,
+            transport: Transport::Bluetooth,
+        },
+    ];
+    let readings = vec![
+        BatteryReading {
+            id: "a".into(),
+            presence: Presence::Connected,
+            level: BatteryLevel::Exact(82),
+            charge: ChargeState::OnBattery,
+            observed_at_ms: 0,
+        },
+        BatteryReading {
+            id: "b".into(),
+            presence: Presence::Connected,
+            level: BatteryLevel::Exact(45),
+            charge: ChargeState::Charging,
+            observed_at_ms: 0,
+        },
+    ];
+    let model = tray_model::project(&readings, &devices, &AppConfig::default(), false);
+    assert_eq!(model.tooltip, "Mouse A · 82% · Pad B · 45% (Carregando)");
+    assert_eq!(model.lines[0].text, "Mouse A · 82%");
+    assert_eq!(model.lines[1].text, "Pad B · 45% (Carregando)");
+    let empty = tray_model::project(&[], &[], &AppConfig::default(), false);
+    assert_eq!(
+        empty.tooltip,
+        "Hardware Battery · Nenhum dispositivo conectado"
+    );
+}
+
+#[test]
+fn low_alert_toggle_and_three_device_latches_are_isolated() {
+    let mut policy = AlertPolicy::default();
+    let mut cfg = AppConfig::default();
+    let mk = |id: &str| BatteryReading {
+        id: id.into(),
+        presence: Presence::Connected,
+        level: BatteryLevel::Exact(10),
+        charge: ChargeState::OnBattery,
+        observed_at_ms: 0,
+    };
+    cfg.low_battery_enabled = false;
+    for id in ["a", "b", "c"] {
+        assert!(policy.evaluate(&mk(id), id, &cfg).is_empty());
+    }
+    cfg.low_battery_enabled = true;
+    for id in ["a", "b", "c"] {
+        assert_eq!(policy.evaluate(&mk(id), id, &cfg).len(), 1);
+    }
+    assert!(policy.evaluate(&mk("a"), "a", &cfg).is_empty());
+}
+
+#[test]
+fn config_store_write_failure_preserves_existing_data() {
+    let root = std::env::temp_dir().join(format!("hb-fail-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("config.toml");
+    std::fs::create_dir(&path).unwrap();
+    let mut store = hardware_battery::adapters::toml_store::TomlStore::new(&path);
+    assert!(store.save(&AppConfig::default()).is_err());
+    assert!(path.is_dir());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn compx_timeout_marks_partial_without_fabricating_zero() {
+    let hid = FakeHid {
+        interfaces: vec![hid_i("dongle", 0x3554, 0xf54f, "Dongle")],
+        output_retryable_error: true,
+        ..Default::default()
+    };
+    let mut adapter = compx::RedragonCompxAdapter { hid };
+    let result = adapter.poll(PollContext {
+        deadline_ms: 20,
+        generation: 1,
+    });
+    assert_eq!(result.readings[0].presence, Presence::Disconnected);
+    assert_eq!(result.readings[0].level, BatteryLevel::Unavailable);
+    assert_eq!(result.discovery, Some(Discovery::Partial));
+}
+
+#[test]
+fn probe_partial_inventory_is_reported_without_panicking() {
+    let mut hid = FakeHid {
+        enumerate_error: true,
+        ..Default::default()
+    };
+    let mut xi = FakeX::default();
+    let (text, partial) = hardware_battery::adapters::probe::render(&mut hid, &mut xi, 50).unwrap();
+    assert!(partial);
+    assert!(text.contains("Hardware Battery · Probe"));
+}
+
+#[test]
+fn dualsense_feature_toggle_can_change_without_recreating_adapter() {
+    use std::sync::atomic::Ordering;
+    let mut basic = vec![0; 64];
+    basic[0] = 1;
+    let mut feature = vec![0; 41];
+    feature[0] = 5;
+    feature[6] = 2;
+    put_crc(&mut feature, 0xa3, 37);
+    let hid = FakeHid {
+        interfaces: vec![hid_i("bt", 0x054c, 0x0ce6, "Bluetooth")],
+        input: BTreeMap::from([("bt".into(), basic)]),
+        feature,
+        ..Default::default()
+    };
+    let mut adapter = dualsense::DualSenseAdapter::new(hid, false);
+    let setting = adapter.feature05_control();
+    let ctx = PollContext {
+        deadline_ms: 100,
+        generation: 1,
+    };
+    let _ = adapter.poll(ctx);
+    assert_eq!(adapter.hid.feature_calls, 0);
+    setting.store(true, Ordering::Release);
+    let _ = adapter.poll(PollContext {
+        deadline_ms: 101,
+        generation: 2,
+    });
+    assert_eq!(adapter.hid.feature_calls, 1);
+}
+
+#[test]
+fn menu_tree_has_readonly_devices_separators_and_commands_in_exact_order() {
+    use tray_model::{menu_entries, MenuEntry as E};
+    let entries = menu_entries(
+        &["Pad · 82%".into(), "Mouse · 45% (Carregando)".into()],
+        true,
+    );
+    assert_eq!(
+        entries,
+        vec![
+            E::Device("Pad · 82%".into()),
+            E::Device("Mouse · 45% (Carregando)".into()),
+            E::Separator,
+            E::Action {
+                label: "Atualizar agora",
+                command: 1001,
+                checked: false
+            },
+            E::Action {
+                label: "Configurações...",
+                command: 1002,
+                checked: false
+            },
+            E::Action {
+                label: "Iniciar com o Windows",
+                command: 1003,
+                checked: true
+            },
+            E::Separator,
+            E::Action {
+                label: "Sair",
+                command: 1004,
+                checked: false
+            },
+        ]
+    );
+    assert_eq!(
+        menu_entries(&[], false)[0],
+        E::Device("Nenhum dispositivo conectado".into())
+    );
+}
+
+#[test]
+fn menu_commands_route_to_fake_effects_and_toggle_autostart() {
+    use tray_model::{decode_menu_command, MenuCommand as C};
+    #[derive(Default)]
+    struct Fake {
+        refresh: usize,
+        settings: usize,
+        auto: bool,
+        quit: usize,
+    }
+    impl Fake {
+        fn run(&mut self, c: C) {
+            match c {
+                C::Refresh => self.refresh += 1,
+                C::OpenSettings => self.settings += 1,
+                C::SetAutostart(v) => self.auto = v,
+                C::Quit => self.quit += 1,
+            }
+        }
+    }
+    let mut f = Fake::default();
+    for id in 1001..=1004 {
+        f.run(decode_menu_command(id, f.auto).unwrap());
+    }
+    assert_eq!((f.refresh, f.settings, f.auto, f.quit), (1, 1, true, 1));
+    assert!(decode_menu_command(9999, false).is_none());
+}
+
+#[test]
+fn tooltip_official_strings_and_utf16_truncation_preserve_surrogate_pairs() {
+    use hardware_battery::adapters::notification_text::truncate_utf16;
+    let empty = tray_model::project(&[], &[], &AppConfig::default(), false);
+    assert_eq!(
+        empty.tooltip,
+        "Hardware Battery · Nenhum dispositivo conectado"
+    );
+    let long = "Controle 🥟 á".repeat(30);
+    let units = truncate_utf16(&long, 127);
+    assert!(units.len() <= 127);
+    let s = String::from_utf16(&units).expect("não deve cortar surrogate pair");
+    assert!(s.starts_with("Controle 🥟 á"));
+}
+
+#[test]
+fn settings_save_cancel_and_autostart_compensation_are_transactional_with_fakes() {
+    use hardware_battery::application::settings::resolve_settings;
+    #[derive(Default)]
+    struct Store {
+        writes: usize,
+        fail: bool,
+        saved: Option<AppConfig>,
+    }
+    impl ConfigStorePort for Store {
+        fn load(&self) -> Result<AppConfig, PortError> {
+            Ok(self.saved.clone().unwrap_or_default())
+        }
+        fn save(&mut self, c: &AppConfig) -> Result<(), PortError> {
+            self.writes += 1;
+            if self.fail {
+                return Err(PortError {
+                    kind: PortErrorKind::Io,
+                    operation: "fake save",
+                    retryable: false,
+                });
+            }
+            self.saved = Some(c.clone());
+            Ok(())
+        }
+    }
+    #[derive(Default)]
+    struct Auto {
+        enabled: bool,
+        writes: usize,
+    }
+    impl AutostartPort for Auto {
+        fn status(&self) -> Result<bool, PortError> {
+            Ok(self.enabled)
+        }
+        fn set_enabled(&mut self, v: bool) -> Result<bool, PortError> {
+            self.writes += 1;
+            self.enabled = v;
+            Ok(v)
+        }
+    }
+    let mut store = Store::default();
+    let mut auto = Auto::default();
+    assert_eq!(resolve_settings(None, &mut store, &mut auto).unwrap(), None);
+    assert_eq!((store.writes, auto.writes), (0, 0));
+    store.fail = true;
+    let draft = AppConfig {
+        autostart: true,
+        ..AppConfig::default()
+    };
+    assert!(resolve_settings(Some(draft), &mut store, &mut auto).is_err());
+    assert!(!auto.enabled, "failed config write compensates autostart");
+    assert_eq!(auto.writes, 2, "apply then restore");
+}
+
+#[test]
+fn probe_exit_codes_and_report_redact_raw_hid_identifiers() {
+    use hardware_battery::adapters::probe;
+    assert_eq!(probe::exit_code(false), 0);
+    assert_eq!(probe::exit_code(true), 1);
+    let secret_path = "C:\\Users\\Lucas\\device-serial-secret";
+    let mut hid = FakeHid {
+        interfaces: vec![hid_i(secret_path, 0x054c, 0x0ce6, "Bluetooth")],
+        ..Default::default()
+    };
+    let mut xi = FakeX::default();
+    let (report, partial) = probe::render(&mut hid, &mut xi, 50).unwrap();
+    assert_eq!(probe::exit_code(partial), 0);
+    assert!(report.contains("054C:0CE6"));
+    assert!(!report.contains(secret_path));
+    assert!(!report.contains("Lucas"));
+}
+
+#[test]
+fn probe_cli_classifies_invalid_arguments_for_exit_two() {
+    use hardware_battery::adapters::probe::{classify_args, LaunchMode};
+    assert_eq!(classify_args(&[]), LaunchMode::Resident);
+    assert_eq!(classify_args(&["--probe".into()]), LaunchMode::Probe);
+    assert_eq!(
+        classify_args(&["--probe".into(), "extra".into()]),
+        LaunchMode::Invalid
+    );
+    assert_eq!(classify_args(&["unknown".into()]), LaunchMode::Invalid);
 }

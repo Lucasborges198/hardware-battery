@@ -1,3 +1,23 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMode {
+    Resident,
+    Probe,
+    Invalid,
+}
+pub fn classify_args(args: &[String]) -> LaunchMode {
+    match args {
+        [] => LaunchMode::Resident,
+        [flag] if flag == "--probe" => LaunchMode::Probe,
+        _ => LaunchMode::Invalid,
+    }
+}
+pub fn exit_code(partial: bool) -> i32 {
+    if partial {
+        1
+    } else {
+        0
+    }
+}
 use crate::ports::{HidTransportPort, XInputTransportPort};
 pub fn render<T: HidTransportPort, X: XInputTransportPort>(
     hid: &mut T,

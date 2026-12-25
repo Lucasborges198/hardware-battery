@@ -1,11 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|a| a == "--probe") {
-        if args.len() != 1 {
-            eprintln!("Uso: hardware-battery.exe [--probe]");
-            std::process::exit(2)
-        }
+    if hardware_battery::adapters::probe::classify_args(&args)
+        == hardware_battery::adapters::probe::LaunchMode::Probe
+    {
         #[cfg(windows)]
         {
             use windows_sys::Win32::{
@@ -34,7 +32,7 @@ fn main() {
             ) {
                 Ok((text, partial)) => {
                     print!("{text}");
-                    std::process::exit(if partial { 1 } else { 0 })
+                    std::process::exit(hardware_battery::adapters::probe::exit_code(partial))
                 }
                 Err(_) => std::process::exit(1),
             }
@@ -45,7 +43,9 @@ fn main() {
             std::process::exit(1)
         }
     }
-    if !args.is_empty() {
+    if hardware_battery::adapters::probe::classify_args(&args)
+        == hardware_battery::adapters::probe::LaunchMode::Invalid
+    {
         eprintln!("Uso: hardware-battery.exe [--probe]");
         std::process::exit(2)
     }
@@ -237,15 +237,28 @@ fn resident() -> Result<(), i32> {
         }
         if let Some(event) = settings::take_event() {
             match event {
-                SettingsEvent::Cancel => settings.close(),
+                SettingsEvent::Cancel => {
+                    let _ = hardware_battery::application::settings::resolve_settings(
+                        None,
+                        &mut store,
+                        &mut autostart,
+                    );
+                    settings.close();
+                }
                 SettingsEvent::Save => match settings.collect() {
                     Ok(next) => {
                         let result = if cfg.autostart == next.autostart {
-                            store.save(&next)
+                            hardware_battery::application::settings::resolve_settings(
+                                Some(next.clone()),
+                                &mut store,
+                                &mut autostart,
+                            )
                         } else {
-                            autostart.set_enabled_with_config(next.autostart, || store.save(&next))
+                            autostart
+                                .set_enabled_with_config(next.autostart, || store.save(&next))
+                                .map(|_| Some(next.clone()))
                         };
-                        if result.is_ok() {
+                        if let Ok(Some(next)) = result {
                             cfg = next;
                             interval_seconds
                                 .store(cfg.poll_interval_seconds as u64, Ordering::Release);

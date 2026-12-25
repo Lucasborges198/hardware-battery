@@ -111,7 +111,12 @@ pub fn project(
                 r.charge == ChargeState::Charging,
                 match r.level {
                     BatteryLevel::Exact(n) => format!("{n}%"),
-                    BatteryLevel::Band { display, .. } => format!("Média (~{display}%)"),
+                    BatteryLevel::Band { min, display, .. } => match min {
+                        0..=10 => format!("Vazia (~{display}%)"),
+                        11..=30 => format!("Baixa (~{display}%)"),
+                        31..=70 => format!("Média (~{display}%)"),
+                        _ => format!("Cheia (~{display}%)"),
+                    },
                     BatteryLevel::Unavailable => "Indisponível".into(),
                 },
             )
@@ -171,7 +176,13 @@ pub fn project(
         lines
             .iter()
             .filter(|x| x.connected)
-            .map(|x| x.text.clone())
+            .map(|x| {
+                format!(
+                    "{}: {}",
+                    x.name,
+                    x.text.split_once(" · ").map(|(_, v)| v).unwrap_or("")
+                )
+            })
             .collect::<Vec<_>>()
             .join(" · ")
     };

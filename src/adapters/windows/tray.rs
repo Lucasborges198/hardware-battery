@@ -321,10 +321,16 @@ impl TrayPort for Win32Tray {
     }
     fn remove(&mut self) {
         unsafe {
-            let d = self.data(NIF_ICON);
-            Shell_NotifyIconW(NIM_DELETE, &d);
-            DestroyIcon(self.icon);
-            DestroyWindow(self.hwnd);
+            if !self.icon.is_null() {
+                DestroyIcon(self.icon);
+                self.icon = std::ptr::null_mut();
+            }
+            if !self.hwnd.is_null() {
+                let d = self.data(NIF_ICON);
+                Shell_NotifyIconW(NIM_DELETE, &d);
+                DestroyWindow(self.hwnd);
+                self.hwnd = std::ptr::null_mut();
+            }
         }
     }
 }

@@ -79,6 +79,11 @@ impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for Redra
             let mut request = [0u8; 17];
             request[0] = 0x08;
             request[1] = 0x04;
+            request[16] = 0x55u8.wrapping_sub(
+                request[..16]
+                    .iter()
+                    .fold(0u8, |sum, b| sum.wrapping_add(*b)),
+            );
             match self
                 .hid
                 .query_output(&i.key, &request, ctx.deadline_ms)

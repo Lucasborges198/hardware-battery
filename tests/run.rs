@@ -125,7 +125,7 @@ fn aliases_and_tooltip() {
         ..AppConfig::default()
     };
     let v = tray_model::project(&[r], &[d], &cfg, false);
-    assert_eq!(v.tooltip, "Desk · 82% (Carregando)");
+    assert_eq!(v.tooltip, "Desk: 82% (Carregando)");
 }
 #[test]
 fn exact_low_alert_has_official_text_and_latches() {
@@ -608,7 +608,7 @@ fn alias_cycle_is_visible_in_tray_and_alert_and_empty_restores_default_after_rel
         &loaded,
         false,
     );
-    assert_eq!(model.tooltip, "Mouse custom · 10%");
+    assert_eq!(model.tooltip, "Mouse custom: 10%");
     let mut alerts = AlertPolicy::default();
     assert_eq!(
         alerts.evaluate(&r, loaded.alias(&d.id, &d.default_name), &loaded)[0].title,
@@ -753,7 +753,7 @@ fn tray_pt_br_strings_and_multiple_device_separators_are_literal() {
         },
     ];
     let model = tray_model::project(&readings, &devices, &AppConfig::default(), false);
-    assert_eq!(model.tooltip, "Mouse A · 82% · Pad B · 45% (Carregando)");
+    assert_eq!(model.tooltip, "Mouse A: 82% · Pad B: 45% (Carregando)");
     assert_eq!(model.lines[0].text, "Mouse A · 82%");
     assert_eq!(model.lines[1].text, "Pad B · 45% (Carregando)");
     let empty = tray_model::project(&[], &[], &AppConfig::default(), false);

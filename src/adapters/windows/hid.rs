@@ -303,7 +303,7 @@ impl HidTransportPort for WindowsHidTransport {
                     continue;
                 }
                 let key = format!("hid:{:04x}:{:04x}:{}", a.VendorID, a.ProductID, index);
-                paths.insert(key.clone(), path);
+                paths.insert(key.clone(), path.clone());
                 out.push(HidInterface {
                     key,
                     vid: a.VendorID,
@@ -313,7 +313,20 @@ impl HidTransportPort for WindowsHidTransport {
                     input_len: caps.InputReportByteLength as usize,
                     output_len: caps.OutputReportByteLength as usize,
                     feature_len: caps.FeatureReportByteLength as usize,
-                    transport: "Unknown".into(),
+                    transport: {
+                        let path_text = String::from_utf16_lossy(&path);
+                        let upper = path_text.to_ascii_uppercase();
+                        if upper.contains("BTHENUM")
+                            || upper.contains("BTHLE")
+                            || upper.contains("BLUETOOTH")
+                        {
+                            "Bluetooth".into()
+                        } else if upper.contains("USB") {
+                            "Usb".into()
+                        } else {
+                            "Unknown".into()
+                        }
+                    },
                 });
             }
             self.paths = paths;
@@ -344,9 +357,11 @@ impl HidTransportPort for WindowsHidTransport {
             retryable: true,
         })?;
         let h = open(path)?;
-        let mut buf = request.to_vec();
-        unsafe { io(h.0, &mut buf, true, deadline) }?;
-        Ok(Report(buf))
+        let mut out = request.to_vec();
+        unsafe { io(h.0, &mut out, true, deadline) }?;
+        let mut response = vec![0; 4096];
+        unsafe { io(h.0, &mut response, false, deadline) }?;
+        Ok(Report(response))
     }
     fn get_feature(
         &mut self,

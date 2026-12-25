@@ -189,7 +189,6 @@ fn resident() -> Result<(), i32> {
             Some(TrayCommand::Quit) => {
                 stop.store(true, Ordering::Release);
                 wake.1.notify_one();
-                tray.remove();
                 settings.close();
                 return Ok(());
             }

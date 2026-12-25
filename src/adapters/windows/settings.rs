@@ -329,7 +329,7 @@ impl Win32Settings {
         };
         unsafe {
             let read = |h: HWND| {
-                let mut b = [0u16; 32];
+                let mut b = [0u16; 64];
                 let n = GetWindowTextW(h, b.as_mut_ptr(), b.len() as i32);
                 String::from_utf16_lossy(&b[..n as usize])
             };

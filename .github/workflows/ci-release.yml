@@ -97,7 +97,7 @@ jobs:
           $headers = (& $dumpbin /headers $exe 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0) { throw 'dumpbin /headers failed.' }
           if ($headers -notmatch '(?i)8664 machine \(x64\)') { throw 'PE machine is not x86-64.' }
-          if ($headers -notmatch '(?i)Subsystem\s+00000002\s+\(Windows GUI\)') { throw 'PE subsystem is not Windows GUI (2).' }
+          if ($headers -notmatch '(?im)^\s*2\s+subsystem\s+\(Windows GUI\)\s*$|^\s*Subsystem\s+00000002\s+\(Windows GUI\)\s*$') { throw 'PE subsystem is not Windows GUI (2).' }
 
           Add-Type -TypeDefinition @'
           using System;

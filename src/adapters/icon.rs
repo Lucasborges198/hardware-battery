@@ -111,7 +111,7 @@ pub fn render_themed(
     };
     let gap = if label.len() > 1 { 0.03 } else { 0.0 };
     let total = gw * label.len() as f32 + gap;
-    let left = 0.47 - total / 2.0;
+    let left = 0.47 - total / 2.0 - if charging { 0.075 } else { 0.0 };
     for (di, ch) in label.chars().enumerate() {
         if let Some(d) = ch.to_digit(10) {
             let x0 = left + di as f32 * (gw + gap);
@@ -144,10 +144,10 @@ pub fn render_themed(
             &mut hi,
             n as usize,
             &[
-                (0.735, 0.335),
-                (0.690, 0.375),
-                (0.735, 0.375),
-                (0.700, 0.415),
+                (0.715, 0.345),
+                (0.675, 0.385),
+                (0.715, 0.385),
+                (0.685, 0.425),
             ],
             0.035,
             ink,
@@ -345,6 +345,33 @@ mod tests {
                 charge_ink_pixels > 0,
                 "charging marker must use visible ink at {size}px"
             );
+        }
+    }
+
+    #[test]
+    fn charge_mark_is_separated_from_outer_edge_for_both_labels_and_themes() {
+        for size in [16, 20, 24, 32] {
+            for theme in [TaskbarTheme::Dark, TaskbarTheme::Light] {
+                for count in [1, 4] {
+                    let plain = render_themed(size, count, IconColor::Green, false, theme);
+                    let charged = render_themed(size, count, IconColor::Green, true, theme);
+                    let changed: Vec<_> = plain
+                        .rgba
+                        .chunks(4)
+                        .zip(charged.rgba.chunks(4))
+                        .enumerate()
+                        .filter(|(_, (a, b))| a != b)
+                        .map(|(i, _)| i)
+                        .collect();
+                    assert!(!changed.is_empty(), "charge marker missing at {size}px");
+                    for i in changed {
+                        let x = (i % size as usize) as f32 / size as f32;
+                        let y = 1.0 - (i / size as usize) as f32 / size as f32;
+                        assert!(x < 0.76, "charge marker too close to outer right edge");
+                        assert!(y > 0.30, "charge marker too close to outer bottom edge");
+                    }
+                }
+            }
         }
     }
 }

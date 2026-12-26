@@ -193,9 +193,26 @@ jobs:
           $scanDir = Join-Path $env:TEMP "hardware-battery-defender-$env:GITHUB_RUN_ID"
           $scanFile = Join-Path $scanDir 'hardware-battery.exe'
           New-Item -ItemType Directory -Path $scanDir -Force | Out-Null
+          $removedExclusions = @()
           try {
+            $service = Get-Service -Name WinDefend -ErrorAction Stop
+            if ($service.Status -ne 'Running') {
+              Start-Service -Name WinDefend -ErrorAction Stop
+              (Get-Service -Name WinDefend).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+            }
             Copy-Item -LiteralPath $source -Destination $scanFile
-            $scanOutput = (& $cmd -Scan -ScanType 3 -File $scanFile 2>&1 | Out-String)
+            $scanPath = [IO.Path]::GetFullPath($scanDir).TrimEnd('\')
+            $prefs = Get-MpPreference -ErrorAction Stop
+            $removedExclusions = @($prefs.ExclusionPath | Where-Object {
+              $excluded = [IO.Path]::GetFullPath($_).TrimEnd('\')
+              $scanPath.Equals($excluded, [StringComparison]::OrdinalIgnoreCase) -or
+                $scanPath.StartsWith($excluded + '\', [StringComparison]::OrdinalIgnoreCase)
+            })
+            if ($removedExclusions.Count -gt 0) {
+              Remove-MpPreference -ExclusionPath $removedExclusions -ErrorAction Stop
+              Write-Host "Temporarily removed covering Defender exclusions: $($removedExclusions -join ', ')"
+            }
+            $scanOutput = (& $cmd -Scan -ScanType 3 -File $scanFile -DisableRemediation 2>&1 | Out-String)
             $scanExit = $LASTEXITCODE
             if ($scanOutput) { $scanOutput.TrimEnd() | Write-Host }
             if ($scanExit -ne 0) { throw "Microsoft Defender scan returned $scanExit." }
@@ -207,6 +224,11 @@ jobs:
               'Microsoft Defender scan completed with no detected threat for this executable.'
             }
           } finally {
+            if ($removedExclusions.Count -gt 0) {
+              $current = @(Get-MpPreference -ErrorAction SilentlyContinue).ExclusionPath
+              $restore = @($removedExclusions | Where-Object { $_ -notin $current })
+              if ($restore.Count -gt 0) { Add-MpPreference -ExclusionPath $restore -ErrorAction Stop }
+            }
             Remove-Item -LiteralPath $scanDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 

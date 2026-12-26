@@ -73,11 +73,22 @@ jobs:
       - name: Build release executable
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
-      - name: Inspect PE headers, resources, version and DLL imports
+      - name: Resolve Cargo target directory
+        id: cargo-target
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target/x86_64-pc-windows-msvc/release/hardware-battery.exe'
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $metadata.target_directory) { throw 'Could not resolve Cargo target directory.' }
+          "directory=$($metadata.target_directory)" >> $env:GITHUB_OUTPUT
+
+      - name: Inspect PE headers, resources, version and DLL imports
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIRECTORY: ${{ steps.cargo-target.outputs.directory }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:CARGO_TARGET_DIRECTORY 'x86_64-pc-windows-msvc/release/hardware-battery.exe'
           if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing executable: $exe" }
 
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -139,9 +150,11 @@ jobs:
 
       - name: Run read-only probe
         shell: pwsh
+        env:
+          CARGO_TARGET_DIRECTORY: ${{ steps.cargo-target.outputs.directory }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target/x86_64-pc-windows-msvc/release/hardware-battery.exe'
+          $exe = Join-Path $env:CARGO_TARGET_DIRECTORY 'x86_64-pc-windows-msvc/release/hardware-battery.exe'
           $out = Join-Path $env:RUNNER_TEMP 'probe-output.bin'
           $command = '"{0}" --probe > "{1}" 2>&1' -f $exe, $out
           & $env:ComSpec /d /s /c $command
@@ -154,13 +167,15 @@ jobs:
 
       - name: Scan executable with Microsoft Defender
         shell: pwsh
+        env:
+          CARGO_TARGET_DIRECTORY: ${{ steps.cargo-target.outputs.directory }}
         run: |
           $ErrorActionPreference = 'Stop'
           $mp = Join-Path $env:ProgramData 'Microsoft/Windows Defender/Platform'
           $cmd = Get-ChildItem -Path $mp -Filter MpCmdRun.exe -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (-not $cmd) { $cmd = Join-Path $env:ProgramFiles 'Windows Defender/MpCmdRun.exe' }
           if (-not (Test-Path -LiteralPath $cmd)) { throw 'MpCmdRun.exe was not found.' }
-          & $cmd -Scan -ScanType 3 -File (Join-Path $env:GITHUB_WORKSPACE 'target/x86_64-pc-windows-msvc/release/hardware-battery.exe')
+          & $cmd -Scan -ScanType 3 -File (Join-Path $env:CARGO_TARGET_DIRECTORY 'x86_64-pc-windows-msvc/release/hardware-battery.exe')
           if ($LASTEXITCODE -ne 0) { throw "Microsoft Defender scan returned $LASTEXITCODE." }
           $status = Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.Resources -match 'hardware-battery\.exe' }
           if ($status) { throw 'Microsoft Defender reported a threat associated with hardware-battery.exe.' }
@@ -168,9 +183,11 @@ jobs:
 
       - name: Create SHA256SUMS.txt (UTF-8, LF)
         shell: pwsh
+        env:
+          CARGO_TARGET_DIRECTORY: ${{ steps.cargo-target.outputs.directory }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target/x86_64-pc-windows-msvc/release/hardware-battery.exe'
+          $exe = Join-Path $env:CARGO_TARGET_DIRECTORY 'x86_64-pc-windows-msvc/release/hardware-battery.exe'
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           $line = "$hash  hardware-battery.exe`n"
           [IO.File]::WriteAllText((Join-Path $env:GITHUB_WORKSPACE 'SHA256SUMS.txt'), $line, [Text.UTF8Encoding]::new($false))

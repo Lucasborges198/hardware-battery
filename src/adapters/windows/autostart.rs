@@ -31,6 +31,35 @@ impl Drop for Key {
 }
 pub struct WindowsAutostart;
 impl WindowsAutostart {
+    fn current_command() -> Result<String, PortError> {
+        let mut buf = [0u16; 32768];
+        let n =
+            unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) }
+                as usize;
+        if n == 0 || n >= buf.len() {
+            return Err(err("get executable path"));
+        }
+        let path = String::from_utf16(&buf[..n]).map_err(|_| err("decode executable path"))?;
+        let command = format!("\"{path}\"");
+        if command.encode_utf16().count() > 260 {
+            return Err(PortError {
+                kind: PortErrorKind::InvalidFrame,
+                operation: "autostart path too long",
+                retryable: false,
+            });
+        }
+        Ok(command)
+    }
+
+    /// Keeps an enabled Run value pointed at this executable after a move.
+    pub fn ensure_enabled_path(&mut self) -> Result<bool, PortError> {
+        let command = Self::current_command()?;
+        if matches!(Self::read(), Ok(Some(current)) if current == command) {
+            return Ok(true);
+        }
+        self.set_enabled(true)
+    }
+
     fn open(create: bool) -> Result<Key, PortError> {
         let path = wide(SUBKEY);
         let mut key = std::ptr::null_mut();
@@ -163,22 +192,7 @@ impl AutostartPort for WindowsAutostart {
         let key = Self::open(true)?;
         let name = wide(VALUE);
         if enabled {
-            let mut buf = [0u16; 32768];
-            let n = unsafe {
-                GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32)
-            } as usize;
-            if n == 0 || n >= buf.len() {
-                return Err(err("get executable path"));
-            }
-            let path = String::from_utf16(&buf[..n]).map_err(|_| err("decode executable path"))?;
-            let command = format!("\"{path}\"");
-            if command.encode_utf16().count() > 260 {
-                return Err(PortError {
-                    kind: PortErrorKind::InvalidFrame,
-                    operation: "autostart path too long",
-                    retryable: false,
-                });
-            }
+            let command = Self::current_command()?;
             let mut data = command
                 .encode_utf16()
                 .chain([0])

@@ -1,7 +1,7 @@
 use crate::ports::{NotificationPort, PortError, PortErrorKind};
 use windows_sys::Win32::{
     Foundation::HWND,
-    UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIM_MODIFY, NOTIFYICONDATAW},
+    UI::Shell::{Shell_NotifyIconW, NIM_MODIFY, NOTIFYICONDATAW},
 };
 
 pub use crate::adapters::notification_text::truncate_utf16;
@@ -31,7 +31,7 @@ impl NotificationPort for Win32Notifier {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: self.id,
-            uFlags: NIF_INFO,
+            uFlags: crate::adapters::tray_contract::notification_flags(),
             ..Default::default()
         };
         put(&mut data.szInfoTitle, &msg.title, 63);

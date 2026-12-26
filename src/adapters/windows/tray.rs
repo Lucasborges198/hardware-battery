@@ -10,6 +10,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
     Mutex,
 };
+use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{
@@ -19,8 +20,9 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-            NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+            Shell_NotifyIconGetRect, Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+            NOTIFYICON_VERSION_4,
         },
         WindowsAndMessaging::*,
     },
@@ -34,6 +36,7 @@ const CMD_QUIT: u32 = 1004;
 static COMMAND: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 static RESTORE: AtomicU32 = AtomicU32::new(0);
+static DEVICE_CHANGED: AtomicU32 = AtomicU32::new(0);
 static MENU: Mutex<(Vec<String>, bool)> = Mutex::new((Vec::new(), false));
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -56,6 +59,9 @@ pub fn take_command() -> Option<TrayCommand> {
 pub fn take_restore() -> bool {
     RESTORE.swap(0, Ordering::AcqRel) != 0
 }
+pub fn take_device_change() -> bool {
+    DEVICE_CHANGED.swap(0, Ordering::AcqRel) != 0
+}
 fn err(op: &'static str) -> PortError {
     PortError {
         kind: PortErrorKind::Io,
@@ -68,8 +74,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         RESTORE.store(1, Ordering::Release);
         return 0;
     }
+    if msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE {
+        RESTORE.store(1, Ordering::Release);
+        return 0;
+    }
+    if msg == WM_DEVICECHANGE {
+        DEVICE_CHANGED.store(1, Ordering::Release);
+        return 0;
+    }
     if msg == CALLBACK {
-        let event = l as u32;
+        // NOTIFYICON_VERSION_4 packs the event in LOWORD(lParam) and the
+        // icon identifier in HIWORD(lParam).
+        let (event, _icon_id) = crate::adapters::tray_contract::callback_words(l);
+        let event = event as u32;
         if event == WM_RBUTTONUP
             || event == WM_CONTEXTMENU
             || event == NIN_SELECT
@@ -170,7 +187,10 @@ fn make_icon(rgba: &[u8], w: u32, h: u32) -> Result<HICON, PortError> {
         for (src, d) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
             d.copy_from_slice(&[src[2], src[1], src[0], src[3]])
         }
-        let mask = CreateBitmap(w as i32, h as i32, 1, 1, std::ptr::null());
+        // A monochrome AND mask must be initialized even when the color DIB
+        // carries an alpha channel; a null source leaves undefined pixels.
+        let mask_bits = vec![0u8; (w as usize).div_ceil(16) * 2 * h as usize];
+        let mask = CreateBitmap(w as i32, h as i32, 1, 1, mask_bits.as_ptr().cast());
         if mask.is_null() {
             DeleteObject(color);
             return Err(err("CreateBitmap icon mask"));
@@ -196,6 +216,56 @@ pub struct Win32Tray {
     pub hwnd: HWND,
     icon: HICON,
     tooltip: String,
+    visual: Option<(usize, IconColor, bool, u32, icon::TaskbarTheme)>,
+}
+fn system_theme() -> icon::TaskbarTheme {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let path: Vec<u16> = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let name: Vec<u16> = "SystemUsesLightTheme\0".encode_utf16().collect();
+    let mut value = 0u32;
+    let mut kind = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            &mut kind,
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if rc == 0 && kind == 4 && value != 0 {
+        icon::TaskbarTheme::Light
+    } else {
+        icon::TaskbarTheme::Dark
+    }
+}
+fn tray_icon_size(hwnd: HWND) -> u32 {
+    unsafe {
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: hwnd,
+            uID: ID,
+            guidItem: Default::default(),
+        };
+        let mut rect = windows_sys::Win32::Foundation::RECT::default();
+        if Shell_NotifyIconGetRect(&id, &mut rect) >= 0 {
+            let w = rect.right.saturating_sub(rect.left) as u32;
+            if (16..=256).contains(&w) {
+                return w;
+            }
+        }
+        let dpi_metric = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+        if dpi_metric > 0 {
+            dpi_metric.clamp(16, 256) as u32
+        } else {
+            GetSystemMetrics(SM_CXSMICON).clamp(16, 256) as u32
+        }
+    }
 }
 impl Win32Tray {
     pub fn new() -> Result<Self, PortError> {
@@ -236,12 +306,15 @@ impl Win32Tray {
                 .chain([0])
                 .collect::<Vec<_>>();
             TASKBAR_MSG.store(RegisterWindowMessageW(task.as_ptr()), Ordering::Release);
-            let raster = icon::render(16, 0, IconColor::Gray, false);
-            let icon = make_icon(&raster.rgba, 16, 16)?;
+            let theme = system_theme();
+            let size = tray_icon_size(hwnd);
+            let raster = icon::render_themed(size, 0, IconColor::Gray, false, theme);
+            let icon = make_icon(&raster.rgba, size, size)?;
             let tray = Self {
                 hwnd,
                 icon,
                 tooltip: String::new(),
+                visual: Some((0, IconColor::Gray, false, size, theme)),
             };
             tray.add()?;
             Ok(tray)
@@ -262,13 +335,15 @@ impl Win32Tray {
     }
     fn add(&self) -> Result<(), PortError> {
         unsafe {
-            let mut d = self.data(NIF_MESSAGE | NIF_ICON | NIF_TIP);
+            let mut d = self.data(crate::adapters::tray_contract::add_flags());
             d.uCallbackMessage = CALLBACK;
             if Shell_NotifyIconW(NIM_ADD, &d) == 0 {
                 return Err(err("NIM_ADD"));
             }
             d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             if Shell_NotifyIconW(NIM_SETVERSION, &d) == 0 {
+                d.uFlags = 0;
+                Shell_NotifyIconW(NIM_DELETE, &d);
                 return Err(err("NIM_SETVERSION"));
             }
             Ok(())
@@ -277,8 +352,32 @@ impl Win32Tray {
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
-    pub fn restore(&self) -> Result<(), PortError> {
-        self.add()
+    pub fn restore(&mut self) -> Result<(), PortError> {
+        let (count, color, charging, old_size, old_theme) =
+            self.visual
+                .unwrap_or((0, IconColor::Gray, false, 16, icon::TaskbarTheme::Dark));
+        let size = tray_icon_size(self.hwnd);
+        let theme = system_theme();
+        if (size, theme) != (old_size, old_theme) {
+            let raster = icon::render_themed(size, count, color, charging, theme);
+            let candidate = make_icon(&raster.rgba, size, size)?;
+            let old = self.icon;
+            self.icon = candidate;
+            if let Err(error) = self.add() {
+                self.icon = old;
+                unsafe {
+                    DestroyIcon(candidate);
+                }
+                return Err(error);
+            }
+            unsafe {
+                DestroyIcon(old);
+            }
+            self.visual = Some((count, color, charging, size, theme));
+            Ok(())
+        } else {
+            self.add()
+        }
     }
 }
 impl TrayPort for Win32Tray {
@@ -299,37 +398,54 @@ impl TrayPort for Win32Tray {
             crate::application::tray_model::TraySeverity::Yellow => IconColor::Yellow,
             crate::application::tray_model::TraySeverity::Red => IconColor::Red,
         };
-        let raster = icon::render(
-            16,
-            m.connected_count,
-            color,
-            m.lines.iter().any(|x| x.connected && x.charging),
-        );
-        let new = make_icon(&raster.rgba, 16, 16)?;
+        let charging = m.lines.iter().any(|x| x.connected && x.charging);
+        let size = tray_icon_size(self.hwnd);
+        let theme = system_theme();
+        let desired = (m.connected_count, color, charging, size, theme);
+        let visual_changed = self.visual != Some(desired);
+        let candidate = if visual_changed {
+            let raster = icon::render_themed(size, m.connected_count, color, charging, theme);
+            Some(make_icon(&raster.rgba, size, size)?)
+        } else {
+            None
+        };
         let old = self.icon;
-        self.icon = new;
+        if let Some(new) = candidate {
+            self.icon = new;
+        }
         unsafe {
-            let d = self.data(NIF_ICON | NIF_TIP);
+            let flags = if visual_changed {
+                crate::adapters::tray_contract::modify_flags()
+            } else {
+                crate::adapters::tray_contract::NIF_TIP
+                    | crate::adapters::tray_contract::NIF_SHOWTIP
+            };
+            let d = self.data(flags);
             if Shell_NotifyIconW(NIM_MODIFY, &d) == 0 {
                 self.icon = old;
-                DestroyIcon(new);
+                if let Some(new) = candidate {
+                    DestroyIcon(new);
+                }
                 return Err(err("NIM_MODIFY"));
             }
-            DestroyIcon(old);
+            if candidate.is_some() {
+                DestroyIcon(old);
+                self.visual = Some(desired);
+            }
         }
         Ok(())
     }
     fn remove(&mut self) {
         unsafe {
-            if !self.icon.is_null() {
-                DestroyIcon(self.icon);
-                self.icon = std::ptr::null_mut();
-            }
             if !self.hwnd.is_null() {
-                let d = self.data(NIF_ICON);
+                let d = self.data(0);
                 Shell_NotifyIconW(NIM_DELETE, &d);
                 DestroyWindow(self.hwnd);
                 self.hwnd = std::ptr::null_mut();
+            }
+            if !self.icon.is_null() {
+                DestroyIcon(self.icon);
+                self.icon = std::ptr::null_mut();
             }
         }
     }

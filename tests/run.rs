@@ -181,6 +181,49 @@ fn legacy_config_without_known_devices_loads_with_empty_map() {
 }
 
 #[test]
+fn bootstrap_defaults_autostart_only_for_first_run_and_repairs_enabled_path() {
+    use hardware_battery::application::bootstrap::{
+        autostart_enabled, autostart_path_needs_repair, DeviceChangeDebouncer,
+    };
+    assert!(autostart_enabled(false, false), "clean first run opts in");
+    assert!(autostart_enabled(true, true));
+    assert!(
+        !autostart_enabled(true, false),
+        "manual off survives restart"
+    );
+    assert!(autostart_path_needs_repair(
+        true,
+        Some("old.exe"),
+        "new.exe"
+    ));
+    assert!(!autostart_path_needs_repair(
+        true,
+        Some("new.exe"),
+        "new.exe"
+    ));
+    assert!(!autostart_path_needs_repair(
+        false,
+        Some("old.exe"),
+        "new.exe"
+    ));
+
+    // v1 config omitted v2 fields; serde defaults keep it readable and preserve off.
+    let legacy: AppConfig = toml::from_str(
+        "schema_version = 1\nstart_with_windows = false\nlow_threshold_percent = 20\n",
+    )
+    .unwrap();
+    assert!(!autostart_enabled(true, legacy.autostart));
+    assert!(legacy.known_devices.is_empty());
+
+    let mut debounce = DeviceChangeDebouncer::new(600);
+    debounce.notify(100);
+    debounce.notify(250);
+    assert!(!debounce.take_due(849));
+    assert!(debounce.take_due(850));
+    assert!(!debounce.take_due(900));
+}
+
+#[test]
 fn alert_full_requires_observed_charge_transition() {
     let mut p = AlertPolicy::default();
     let cfg = AppConfig::default();
@@ -695,7 +738,7 @@ fn icon_pole_is_drawn_and_charge_marker_stays_outside_center_digit() {
         let i = (y * r.width as usize + x) * 4;
         [r.rgba[i], r.rgba[i + 1], r.rgba[i + 2], r.rgba[i + 3]]
     };
-    assert_eq!(pixel(&plain, 13, 8), [35, 190, 80, 255]);
+    assert_ne!(pixel(&plain, 13, 8)[3], 0, "battery terminal is visible");
     for y in 5..=10 {
         for x in 4..=11 {
             assert_eq!(
@@ -705,7 +748,7 @@ fn icon_pole_is_drawn_and_charge_marker_stays_outside_center_digit() {
             );
         }
     }
-    assert_ne!(pixel(&plain, 1, 1), pixel(&charging, 1, 1));
+    assert_ne!(pixel(&plain, 13, 11), pixel(&charging, 13, 11));
 }
 
 #[test]

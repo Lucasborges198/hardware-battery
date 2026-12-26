@@ -5,23 +5,48 @@ pub enum IconColor {
     Yellow,
     Red,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskbarTheme {
+    Light,
+    Dark,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Raster {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
 }
-const DIGITS: [[u8; 5]; 10] = [
-    [7, 5, 5, 5, 7],
-    [2, 6, 2, 2, 7],
-    [7, 1, 7, 4, 7],
-    [7, 1, 7, 1, 7],
-    [5, 5, 7, 1, 1],
-    [7, 4, 7, 1, 7],
-    [7, 4, 7, 5, 7],
-    [7, 1, 1, 1, 1],
-    [7, 5, 7, 5, 7],
-    [7, 5, 7, 1, 7],
+const DIGITS: [[u8; 7]; 10] = [
+    [
+        0b1111110, 0b1000010, 0b1000010, 0b1000010, 0b1000010, 0b1000010, 0b1111110,
+    ],
+    [
+        0b0010000, 0b0110000, 0b0010000, 0b0010000, 0b0010000, 0b0010000, 0b0111000,
+    ],
+    [
+        0b1111110, 0b0000010, 0b0000010, 0b1111110, 0b1000000, 0b1000000, 0b1111110,
+    ],
+    [
+        0b1111110, 0b0000010, 0b0000010, 0b0111110, 0b0000010, 0b0000010, 0b1111110,
+    ],
+    [
+        0b1000010, 0b1000010, 0b1000010, 0b1111110, 0b0000010, 0b0000010, 0b0000010,
+    ],
+    [
+        0b1111110, 0b1000000, 0b1000000, 0b1111110, 0b0000010, 0b0000010, 0b1111110,
+    ],
+    [
+        0b1111110, 0b1000000, 0b1000000, 0b1111110, 0b1000010, 0b1000010, 0b1111110,
+    ],
+    [
+        0b1111110, 0b0000010, 0b0000100, 0b0001000, 0b0010000, 0b0010000, 0b0010000,
+    ],
+    [
+        0b1111110, 0b1000010, 0b1000010, 0b1111110, 0b1000010, 0b1000010, 0b1111110,
+    ],
+    [
+        0b1111110, 0b1000010, 0b1000010, 0b1111110, 0b0000010, 0b0000010, 0b1111110,
+    ],
 ];
 pub fn color_for(percent: Option<u8>, threshold: u8) -> IconColor {
     match percent {
@@ -32,60 +57,132 @@ pub fn color_for(percent: Option<u8>, threshold: u8) -> IconColor {
     }
 }
 pub fn render(size: u32, count: usize, color: IconColor, charging: bool) -> Raster {
-    let n = size.clamp(16, 32);
-    let mut rgba = vec![0; n as usize * n as usize * 4];
-    let c = match color {
-        IconColor::Gray => [130, 135, 140, 255],
-        IconColor::Green => [35, 190, 80, 255],
-        IconColor::Yellow => [245, 190, 35, 255],
-        IconColor::Red => [220, 55, 55, 255],
+    render_themed(size, count, color, charging, TaskbarTheme::Dark)
+}
+pub fn render_themed(
+    size: u32,
+    count: usize,
+    color: IconColor,
+    charging: bool,
+    theme: TaskbarTheme,
+) -> Raster {
+    let n = size.max(16);
+    let h = n as usize * 4;
+    let mut hi = vec![[0u8; 4]; h * h];
+    let fill = match color {
+        IconColor::Gray => [135, 147, 155, 255],
+        IconColor::Green => [46, 170, 105, 255],
+        IconColor::Yellow => [232, 165, 42, 255],
+        IconColor::Red => [216, 75, 75, 255],
     };
-    let w = n as usize;
-    for y in 5..n.saturating_sub(4) as usize {
-        for x in 2..n.saturating_sub(2) as usize {
-            if y == 5 || y == n as usize - 5 || x == 2 || x == w - 4 {
-                pixel(&mut rgba, w, x, y, c)
+    let ink = match theme {
+        TaskbarTheme::Light => [23, 43, 58, 255],
+        TaskbarTheme::Dark => [244, 240, 232, 255],
+    };
+    // Normalized geometry is sampled at 4x. Pixel centers keep edges stable at all DPI sizes.
+    for y in 0..h {
+        for x in 0..h {
+            let px = (x as f32 + 0.5) / h as f32;
+            let py = 1.0 - (y as f32 + 0.5) / h as f32;
+            let body = rounded(px, py, 0.12, 0.22, 0.82, 0.78, 0.105);
+            let inner = rounded(px, py, 0.205, 0.305, 0.735, 0.695, 0.045);
+            let terminal = rounded(px, py, 0.82, 0.4, 0.92, 0.6, 0.035);
+            let i = y * h + x;
+            if body && !inner {
+                hi[i] = ink
+            }
+            if inner {
+                hi[i] = fill
+            }
+            if terminal {
+                hi[i] = ink
             }
         }
     }
-    for y in n as usize / 3..=(n as usize * 2 / 3).max(n as usize / 3) {
-        pixel(&mut rgba, w, w - 3, y, c);
-    }
-    let s = count.to_string();
-    let scale = if s.len() > 1 { 1 } else { 2 };
-    let scale_i = scale as i32;
-    let dw = (s.len() * 4 * scale) as i32;
-    let x0 = (n as i32 - dw) / 2;
-    let y0 = (n as i32 - 5 * scale_i) / 2;
-    for (i, ch) in s.chars().enumerate() {
+    let label = if count >= 4 {
+        "4+".to_string()
+    } else {
+        count.to_string()
+    };
+    let (gw, gh) = if label.len() > 1 {
+        (0.43, 0.25)
+    } else {
+        (0.31, 0.31)
+    };
+    let total = gw * label.len() as f32 + if label.len() > 1 { 0.025 } else { 0.0 };
+    let left = 0.47 - total / 2.0;
+    for (di, ch) in label.chars().enumerate() {
         if let Some(d) = ch.to_digit(10) {
-            for (row, bits) in DIGITS[d as usize].iter().enumerate() {
-                for col in 0..3 {
-                    if bits & (1 << (2 - col)) != 0 {
-                        for yy in 0..scale {
-                            for xx in 0..scale {
-                                let x = x0 + i as i32 * 4 * scale_i + col * scale_i + xx as i32;
-                                let y = y0 + row as i32 * scale_i + yy as i32;
-                                if x >= 0 && y >= 0 && (x as u32) < n && (y as u32) < n {
-                                    pixel(
-                                        &mut rgba,
-                                        w,
-                                        x as usize,
-                                        y as usize,
-                                        [255, 255, 255, 255],
-                                    );
-                                }
-                            }
-                        }
+            let x0 = left + di as f32 * (gw + 0.025);
+            let y0 = 0.5 - gh / 2.0;
+            for (row, digit_row) in DIGITS[d as usize].iter().enumerate() {
+                for col in 0..5 {
+                    if digit_row & (1 << (6 - col)) != 0 {
+                        let x = x0 + col as f32 * gw / 5.0;
+                        let y = y0 + row as f32 * gh / 7.0;
+                        paint_rect(
+                            &mut hi,
+                            n as usize,
+                            x,
+                            y,
+                            x + gw / 5.0 * 0.72,
+                            y + gh / 7.0 * 0.72,
+                            ink,
+                        )
                     }
                 }
             }
+        } else if ch == '+' {
+            let x = left + di as f32 * (gw + 0.025) + gw * 0.1;
+            paint_rect(&mut hi, n as usize, x, 0.475, x + gw * 0.8, 0.525, ink);
+            paint_rect(
+                &mut hi,
+                n as usize,
+                x + gw * 0.4,
+                0.425,
+                x + gw * 0.4 + 0.04,
+                0.575,
+                ink,
+            );
         }
     }
     if charging {
-        for y in 1..=2.min(n as usize - 1) {
-            for x in 1..=2.min(n as usize - 1) {
-                pixel(&mut rgba, w, x, y, [255, 255, 255, 255]);
+        polyline(
+            &mut hi,
+            n as usize,
+            &[
+                (0.875, 0.185),
+                (0.790, 0.285),
+                (0.875, 0.285),
+                (0.815, 0.390),
+            ],
+            0.045,
+            ink,
+        );
+    }
+    let mut rgba = vec![0u8; (n * n * 4) as usize];
+    let nn = n as usize;
+    for y in 0..nn {
+        for x in 0..nn {
+            let mut a = 0u32;
+            let mut p = [0u32; 3];
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let c = hi[(y * 4 + sy) * h + x * 4 + sx];
+                    let aa = c[3] as u32;
+                    a += aa;
+                    for k in 0..3 {
+                        p[k] += c[k] as u32 * aa / 255;
+                    }
+                }
+            }
+            let o = (y * nn + x) * 4;
+            let alpha = a / 16;
+            rgba[o + 3] = alpha as u8;
+            if alpha > 0 {
+                for k in 0..3 {
+                    rgba[o + k] = (p[k] * 255 / a) as u8;
+                }
             }
         }
     }
@@ -95,7 +192,77 @@ pub fn render(size: u32, count: usize, color: IconColor, charging: bool) -> Rast
         rgba,
     }
 }
-fn pixel(v: &mut [u8], w: usize, x: usize, y: usize, c: [u8; 4]) {
-    let i = (y * w + x) * 4;
-    v[i..i + 4].copy_from_slice(&c)
+fn rounded(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> bool {
+    let cx = x.clamp(x0 + r, x1 - r);
+    let cy = y.clamp(y0 + r, y1 - r);
+    (x - cx).powi(2) + (y - cy).powi(2) <= r * r && x >= x0 && x <= x1 && y >= y0 && y <= y1
+}
+fn paint_rect(buf: &mut [[u8; 4]], n: usize, x0: f32, y0: f32, x1: f32, y1: f32, c: [u8; 4]) {
+    let h = n * 4;
+    for y in 0..h {
+        for x in 0..h {
+            let px = (x as f32 + 0.5) / h as f32;
+            let py = 1.0 - (y as f32 + 0.5) / h as f32;
+            if px >= x0 && px <= x1 && py >= y0 && py <= y1 {
+                buf[y * h + x] = c
+            }
+        }
+    }
+}
+fn polyline(buf: &mut [[u8; 4]], n: usize, pts: &[(f32, f32)], w: f32, c: [u8; 4]) {
+    let h = n * 4;
+    for y in 0..h {
+        for x in 0..h {
+            let px = (x as f32 + 0.5) / h as f32;
+            let py = 1.0 - (y as f32 + 0.5) / h as f32;
+            for seg in pts.windows(2) {
+                if distance(px, py, seg[0], seg[1]) <= w / 2.0 {
+                    buf[y * h + x] = c;
+                    break;
+                }
+            }
+        }
+    }
+}
+fn distance(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let vx = b.0 - a.0;
+    let vy = b.1 - a.1;
+    let t = (((x - a.0) * vx + (y - a.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+    ((x - a.0 - t * vx).powi(2) + (y - a.1 - t * vy).powi(2)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dpi_counts_states_colors_theme_and_charge_are_distinct() {
+        for size in [16, 20, 24, 32, 40] {
+            let rasters: Vec<_> = (0..=4)
+                .map(|c| render_themed(size, c, IconColor::Green, false, TaskbarTheme::Dark))
+                .collect();
+            for r in &rasters {
+                assert_eq!(r.width, size);
+                assert_eq!(r.rgba.len(), size as usize * size as usize * 4);
+                assert!(r.rgba.iter().any(|v| *v != 0));
+            }
+            for i in 0..4 {
+                assert_ne!(rasters[i].rgba, rasters[i + 1].rgba)
+            }
+            let green = render_themed(size, 1, IconColor::Green, false, TaskbarTheme::Dark);
+            for color in [IconColor::Gray, IconColor::Yellow, IconColor::Red] {
+                assert_ne!(
+                    green.rgba,
+                    render_themed(size, 1, color, false, TaskbarTheme::Dark).rgba
+                )
+            }
+            assert_ne!(
+                green.rgba,
+                render_themed(size, 1, IconColor::Green, true, TaskbarTheme::Dark).rgba
+            );
+            assert_ne!(
+                green.rgba,
+                render_themed(size, 1, IconColor::Green, false, TaskbarTheme::Light).rgba
+            )
+        }
+    }
 }

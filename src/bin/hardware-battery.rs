@@ -126,9 +126,22 @@ fn resident() -> Result<(), i32> {
         return Ok(());
     };
     let mut store = TomlStore::windows_default().map_err(|_| 1)?;
+    let config_exists = store.exists();
     let mut cfg = store.load().map_err(|_| 1)?;
     let mut autostart = WindowsAutostart;
-    cfg.autostart = autostart.status().unwrap_or(false);
+    cfg.autostart =
+        hardware_battery::application::bootstrap::autostart_enabled(config_exists, cfg.autostart);
+    if config_exists {
+        if cfg.autostart {
+            // Update a moved executable's Run path, but preserve an explicit off choice.
+            autostart.ensure_enabled_path().map_err(|_| 1)?;
+        }
+    } else {
+        let first_run = cfg.clone();
+        autostart
+            .set_enabled_with_config(true, || store.save(&first_run))
+            .map_err(|_| 1)?;
+    }
     let mut tray = Win32Tray::new().map_err(|_| 1)?;
     let mut settings = Win32Settings::default();
     let mut notifier = Win32Notifier::new(tray.hwnd(), 1);
@@ -191,6 +204,8 @@ fn resident() -> Result<(), i32> {
         .map_err(|_| 1)?;
     let mut devices = Vec::new();
     let mut readings = Vec::new();
+    let mut device_debounce =
+        hardware_battery::application::bootstrap::DeviceChangeDebouncer::new(600);
     loop {
         unsafe {
             let mut msg = std::mem::zeroed();
@@ -210,6 +225,16 @@ fn resident() -> Result<(), i32> {
             let _ = tray.restore();
             let model = tray_model::project(&readings, &devices, &cfg, cfg.autostart);
             let _ = tray.render(&model);
+        }
+        let now_ms = unsafe { GetTickCount64() };
+        if tray::take_device_change() {
+            device_debounce.notify(now_ms);
+        }
+        if device_debounce.take_due(now_ms) {
+            refresh.store(true, Ordering::Release);
+            let (lock, cv) = &*wake;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_one();
         }
         match tray::take_command() {
             Some(TrayCommand::Quit) => {

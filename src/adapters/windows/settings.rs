@@ -3,6 +3,7 @@ use crate::{
     ports::SettingsUiPort,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
@@ -24,6 +25,36 @@ pub fn take_event() -> Option<SettingsEvent> {
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_DPICHANGED => {
+            let dpi = (w & 0xffff) as u32;
+            apply_window_icons(hwnd, dpi);
+            if l != 0 {
+                let suggested = *(l as *const windows_sys::Win32::Foundation::RECT);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            return 0;
+        }
+        WM_NCDESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsIcons;
+            if !ptr.is_null() {
+                let icons = Box::from_raw(ptr);
+                if !icons.small.is_null() {
+                    DestroyIcon(icons.small);
+                }
+                if !icons.large.is_null() {
+                    DestroyIcon(icons.large);
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+        }
         WM_COMMAND => {
             let id = (w & 0xffff) as u32;
             if id == 1 {
@@ -55,6 +86,42 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         _ => {}
     }
     DefWindowProcW(hwnd, msg, w, l)
+}
+struct SettingsIcons {
+    small: HICON,
+    large: HICON,
+}
+unsafe fn apply_window_icons(hwnd: HWND, dpi: u32) {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsIcons;
+    if ptr.is_null() {
+        return;
+    }
+    let hinstance = GetModuleHandleW(std::ptr::null());
+    let resource = std::ptr::with_exposed_provenance::<u16>(1);
+    let small_px = GetSystemMetricsForDpi(SM_CXSMICON, dpi.max(96)).max(16);
+    let big_px = GetSystemMetricsForDpi(SM_CXICON, dpi.max(96)).max(32);
+    let small = LoadImageW(hinstance, resource, IMAGE_ICON, small_px, small_px, 0) as HICON;
+    let large = LoadImageW(hinstance, resource, IMAGE_ICON, big_px, big_px, 0) as HICON;
+    if small.is_null() || large.is_null() {
+        if !small.is_null() {
+            DestroyIcon(small);
+        }
+        if !large.is_null() {
+            DestroyIcon(large);
+        }
+        return;
+    }
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as LPARAM);
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, large as LPARAM);
+    let old = &mut *ptr;
+    if !old.small.is_null() {
+        DestroyIcon(old.small);
+    }
+    if !old.large.is_null() {
+        DestroyIcon(old.large);
+    }
+    old.small = small;
+    old.large = large;
 }
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -156,6 +223,12 @@ impl Win32Settings {
             if self.hwnd.is_null() {
                 return;
             }
+            let icons = Box::new(SettingsIcons {
+                small: std::ptr::null_mut(),
+                large: std::ptr::null_mut(),
+            });
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, Box::into_raw(icons) as isize);
+            apply_window_icons(self.hwnd, GetDpiForWindow(self.hwnd).max(96));
             let mut y = 14;
             let low = control(
                 self.hwnd,

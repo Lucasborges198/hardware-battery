@@ -20,6 +20,9 @@ impl TomlStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    pub fn exists(&self) -> bool {
+        self.path.is_file()
+    }
     #[cfg(windows)]
     pub fn windows_default() -> Result<Self, PortError> {
         Ok(Self::new(crate::adapters::windows::storage::config_path()?))

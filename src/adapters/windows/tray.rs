@@ -29,6 +29,7 @@ use windows_sys::Win32::{
 };
 const CALLBACK: u32 = WM_APP + 11;
 const ID: u32 = 1;
+const INITIAL_TOOLTIP: &str = "Hardware Battery — carregando dispositivos...";
 const CMD_REFRESH: u32 = 1001;
 const CMD_SETTINGS: u32 = 1002;
 const CMD_AUTOSTART: u32 = 1003;
@@ -313,7 +314,7 @@ impl Win32Tray {
             let tray = Self {
                 hwnd,
                 icon,
-                tooltip: String::new(),
+                tooltip: INITIAL_TOOLTIP.to_string(),
                 visual: Some((0, IconColor::Gray, false, size, theme)),
             };
             tray.add()?;
@@ -448,5 +449,34 @@ impl TrayPort for Win32Tray {
                 self.icon = std::ptr::null_mut();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_notifyicondata_has_initial_tip_and_showtip_flag() {
+        let tray = Win32Tray {
+            hwnd: std::ptr::null_mut(),
+            icon: std::ptr::null_mut(),
+            tooltip: INITIAL_TOOLTIP.to_string(),
+            visual: None,
+        };
+        let data = tray.data(crate::adapters::tray_contract::add_flags());
+        assert_eq!(data.cbSize as usize, std::mem::size_of::<NOTIFYICONDATAW>());
+        assert_ne!(data.uFlags & crate::adapters::tray_contract::NIF_SHOWTIP, 0);
+        assert_ne!(data.szTip[0], 0);
+        assert!(data.szTip.contains(&0), "szTip must be NUL terminated");
+    }
+
+    #[test]
+    fn make_icon_returns_a_destroyable_gdi_icon() {
+        let raster = icon::render(16, 1, IconColor::Green, false);
+        let handle = make_icon(&raster.rgba, raster.width, raster.height)
+            .expect("CreateIconIndirect should succeed on Windows");
+        assert!(!handle.is_null());
+        assert_ne!(unsafe { DestroyIcon(handle) }, 0);
     }
 }

@@ -175,11 +175,26 @@ jobs:
           $cmd = Get-ChildItem -Path $mp -Filter MpCmdRun.exe -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (-not $cmd) { $cmd = Join-Path $env:ProgramFiles 'Windows Defender/MpCmdRun.exe' }
           if (-not (Test-Path -LiteralPath $cmd)) { throw 'MpCmdRun.exe was not found.' }
-          & $cmd -Scan -ScanType 3 -File (Join-Path $env:CARGO_TARGET_DIRECTORY 'x86_64-pc-windows-msvc/release/hardware-battery.exe')
-          if ($LASTEXITCODE -ne 0) { throw "Microsoft Defender scan returned $LASTEXITCODE." }
-          $status = Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.Resources -match 'hardware-battery\.exe' }
-          if ($status) { throw 'Microsoft Defender reported a threat associated with hardware-battery.exe.' }
-          'Microsoft Defender scan completed with no detected threat for this executable.'
+          $source = Join-Path $env:CARGO_TARGET_DIRECTORY 'x86_64-pc-windows-msvc/release/hardware-battery.exe'
+          $scanDir = Join-Path $env:TEMP "hardware-battery-defender-$env:GITHUB_RUN_ID"
+          $scanFile = Join-Path $scanDir 'hardware-battery.exe'
+          New-Item -ItemType Directory -Path $scanDir -Force | Out-Null
+          try {
+            Copy-Item -LiteralPath $source -Destination $scanFile
+            $scanOutput = (& $cmd -Scan -ScanType 3 -File $scanFile 2>&1 | Out-String)
+            $scanExit = $LASTEXITCODE
+            if ($scanOutput) { $scanOutput.TrimEnd() | Write-Host }
+            if ($scanExit -ne 0) { throw "Microsoft Defender scan returned $scanExit." }
+            if ($scanOutput -match '(?i)was skipped') {
+              Write-Warning 'Microsoft Defender scan status: SKIPPED (Defender reported that the scan was skipped). No clean-scan claim is made.'
+            } else {
+              $status = Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.Resources -match 'hardware-battery\.exe' }
+              if ($status) { throw 'Microsoft Defender reported a threat associated with hardware-battery.exe.' }
+              'Microsoft Defender scan completed with no detected threat for this executable.'
+            }
+          } finally {
+            Remove-Item -LiteralPath $scanDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Create SHA256SUMS.txt (UTF-8, LF)
         shell: pwsh

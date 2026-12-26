@@ -131,17 +131,24 @@ fn resident() -> Result<(), i32> {
     let mut autostart = WindowsAutostart;
     cfg.autostart =
         hardware_battery::application::bootstrap::autostart_enabled(config_exists, cfg.autostart);
-    if config_exists {
-        if cfg.autostart {
+    let autostart_requested = cfg.autostart;
+    let autostart_succeeded = if config_exists {
+        if autostart_requested {
             // Update a moved executable's Run path, but preserve an explicit off choice.
-            autostart.ensure_enabled_path().map_err(|_| 1)?;
+            autostart.ensure_enabled_path().is_ok()
+        } else {
+            true
         }
     } else {
         let first_run = cfg.clone();
         autostart
             .set_enabled_with_config(true, || store.save(&first_run))
-            .map_err(|_| 1)?;
-    }
+            .is_ok()
+    };
+    cfg.autostart = hardware_battery::application::bootstrap::autostart_after_attempt(
+        autostart_requested,
+        autostart_succeeded,
+    );
     let mut tray = Win32Tray::new().map_err(|_| 1)?;
     let mut settings = Win32Settings::default();
     let mut notifier = Win32Notifier::new(tray.hwnd(), 1);

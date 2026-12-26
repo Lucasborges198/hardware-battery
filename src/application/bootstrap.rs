@@ -7,6 +7,11 @@ pub fn autostart_enabled(config_exists: bool, configured: bool) -> bool {
     }
 }
 
+/// Keeps the resident app running if the Windows Run entry cannot be written.
+pub fn autostart_after_attempt(requested: bool, succeeded: bool) -> bool {
+    requested && succeeded
+}
+
 /// Whether an enabled Run entry should be refreshed for a moved executable.
 pub fn autostart_path_needs_repair(enabled: bool, registered: Option<&str>, current: &str) -> bool {
     enabled && registered != Some(current)

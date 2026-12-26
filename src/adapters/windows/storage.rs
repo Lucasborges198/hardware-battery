@@ -86,3 +86,22 @@ impl Drop for SingleInstance {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SingleInstance;
+
+    #[test]
+    fn single_instance_rejects_second_owner_and_releases_on_drop() {
+        let first = SingleInstance::acquire()
+            .expect("first mutex acquisition should succeed")
+            .expect("no earlier instance should be active");
+        assert!(SingleInstance::acquire()
+            .expect("second acquisition should be observable")
+            .is_none());
+        drop(first);
+        assert!(SingleInstance::acquire()
+            .expect("mutex should be reacquirable after Drop")
+            .is_some());
+    }
+}

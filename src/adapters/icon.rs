@@ -105,27 +105,28 @@ pub fn render_themed(
         count.to_string()
     };
     let (gw, gh) = if label.len() > 1 {
-        (0.43, 0.25)
+        (0.20, 0.25)
     } else {
         (0.31, 0.31)
     };
-    let total = gw * label.len() as f32 + if label.len() > 1 { 0.025 } else { 0.0 };
+    let gap = if label.len() > 1 { 0.03 } else { 0.0 };
+    let total = gw * label.len() as f32 + gap;
     let left = 0.47 - total / 2.0;
     for (di, ch) in label.chars().enumerate() {
         if let Some(d) = ch.to_digit(10) {
-            let x0 = left + di as f32 * (gw + 0.025);
+            let x0 = left + di as f32 * (gw + gap);
             let y0 = 0.5 - gh / 2.0;
             for (row, digit_row) in DIGITS[d as usize].iter().enumerate() {
-                for col in 0..5 {
+                for col in 0..6 {
                     if digit_row & (1 << (6 - col)) != 0 {
-                        let x = x0 + col as f32 * gw / 5.0;
-                        let y = y0 + row as f32 * gh / 7.0;
+                        let x = x0 + col as f32 * gw / 6.0;
+                        let y = y0 + (6 - row) as f32 * gh / 7.0;
                         paint_rect(
                             &mut hi,
                             n as usize,
                             x,
                             y,
-                            x + gw / 5.0 * 0.72,
+                            x + gw / 6.0 * 0.72,
                             y + gh / 7.0 * 0.72,
                             ink,
                         )
@@ -133,7 +134,7 @@ pub fn render_themed(
                 }
             }
         } else if ch == '+' {
-            let x = left + di as f32 * (gw + 0.025) + gw * 0.1;
+            let x = left + di as f32 * (gw + gap) + gw * 0.1;
             paint_rect(&mut hi, n as usize, x, 0.475, x + gw * 0.8, 0.525, ink);
             paint_rect(
                 &mut hi,
@@ -151,13 +152,13 @@ pub fn render_themed(
             &mut hi,
             n as usize,
             &[
-                (0.875, 0.185),
-                (0.790, 0.285),
-                (0.875, 0.285),
-                (0.815, 0.390),
+                (0.790, 0.340),
+                (0.770, 0.395),
+                (0.790, 0.395),
+                (0.775, 0.450),
             ],
-            0.045,
-            ink,
+            0.025,
+            fill,
         );
     }
     let mut rgba = vec![0u8; (n * n * 4) as usize];
@@ -234,6 +235,14 @@ fn distance(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pixel(r: &Raster, x: f32, y: f32) -> [u8; 4] {
+        let px = (x * r.width as f32) as usize;
+        let py = ((1.0 - y) * r.height as f32) as usize;
+        let i = (py * r.width as usize + px) * 4;
+        r.rgba[i..i + 4].try_into().unwrap()
+    }
+
     #[test]
     fn dpi_counts_states_colors_theme_and_charge_are_distinct() {
         for size in [16, 20, 24, 32, 40] {
@@ -263,6 +272,54 @@ mod tests {
                 green.rgba,
                 render_themed(size, 1, IconColor::Green, false, TaskbarTheme::Light).rgba
             )
+        }
+    }
+
+    #[test]
+    fn glyphs_close_on_the_right_and_one_is_upright() {
+        let zero = render_themed(64, 0, IconColor::Green, false, TaskbarTheme::Dark);
+        let one = render_themed(64, 1, IconColor::Green, false, TaskbarTheme::Dark);
+        let three = render_themed(64, 3, IconColor::Green, false, TaskbarTheme::Dark);
+        let ink = [244, 240, 232, 255];
+        assert_eq!(
+            pixel(&zero, 0.598, 0.625),
+            ink,
+            "zero right stroke is closed"
+        );
+        assert_eq!(
+            pixel(&three, 0.598, 0.625),
+            ink,
+            "three right stroke is closed"
+        );
+        assert_ne!(pixel(&one, 0.34, 0.64), ink, "one has a narrow top");
+        assert_eq!(pixel(&one, 0.38, 0.37), ink, "one has a wider base");
+    }
+
+    #[test]
+    fn four_plus_and_charge_pixels_stay_inside_battery_body() {
+        let plain = render_themed(64, 4, IconColor::Green, false, TaskbarTheme::Dark);
+        let charged = render_themed(64, 4, IconColor::Green, true, TaskbarTheme::Dark);
+        let ink = [244, 240, 232, 255];
+        for y in 0..plain.height {
+            for x in 0..plain.width {
+                let nx = (x as f32 + 0.5) / plain.width as f32;
+                let ny = 1.0 - (y as f32 + 0.5) / plain.height as f32;
+                if pixel(&plain, nx, ny) == ink && nx > 0.24 && nx < 0.70 && ny > 0.36 && ny < 0.64
+                {
+                    assert!(
+                        rounded(nx, ny, 0.205, 0.305, 0.735, 0.695, 0.045),
+                        "4+ escaped cell at ({nx}, {ny})"
+                    );
+                }
+                if pixel(&plain, nx, ny) != pixel(&charged, nx, ny) {
+                    let body = rounded(nx, ny, 0.12, 0.22, 0.82, 0.78, 0.105);
+                    let terminal = rounded(nx, ny, 0.82, 0.4, 0.92, 0.6, 0.035);
+                    assert!(
+                        body || terminal,
+                        "charge escaped battery silhouette at ({nx}, {ny})"
+                    );
+                }
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-# Hardware Battery v0.1
+# Hardware Battery v0.2
 
 Aplicativo nativo para a bandeja do Windows 10/11 x86-64 que mostra bateria de controles e mouse compatíveis. A v0.1 inclui suporte a Redragon M916-PRO-1K (CompX), 8BitDo Ultimate 2 via XInput e Sony DualSense USB/Bluetooth. Dispositivos XInput genéricos também aparecem identificados pelo slot.
 

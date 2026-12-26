@@ -183,9 +183,15 @@ fn legacy_config_without_known_devices_loads_with_empty_map() {
 #[test]
 fn bootstrap_defaults_autostart_only_for_first_run_and_repairs_enabled_path() {
     use hardware_battery::application::bootstrap::{
-        autostart_enabled, autostart_path_needs_repair, DeviceChangeDebouncer,
+        autostart_after_attempt, autostart_enabled, autostart_path_needs_repair,
+        DeviceChangeDebouncer,
     };
     assert!(autostart_enabled(false, false), "clean first run opts in");
+    assert!(autostart_after_attempt(true, true));
+    assert!(
+        !autostart_after_attempt(true, false),
+        "failed registry/config write degrades to an honest disabled menu state"
+    );
     assert!(autostart_enabled(true, true));
     assert!(
         !autostart_enabled(true, false),
@@ -748,7 +754,25 @@ fn icon_pole_is_drawn_and_charge_marker_stays_outside_center_digit() {
             );
         }
     }
-    assert_ne!(pixel(&plain, 13, 11), pixel(&charging, 13, 11));
+    let charge_pixels: Vec<_> = (0..16)
+        .flat_map(|y| (0..16).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&plain, x, y) != pixel(&charging, x, y))
+        .collect();
+    assert!(!charge_pixels.is_empty(), "charging marker is visible");
+    for &(x, y) in &charge_pixels {
+        let px = (x as f32 + 0.5) / 16.0;
+        let py = 1.0 - (y as f32 + 0.5) / 16.0;
+        let inside_body = (0.12..=0.82).contains(&px) && (0.22..=0.78).contains(&py);
+        let inside_terminal = (0.82..=0.92).contains(&px) && (0.4..=0.6).contains(&py);
+        assert!(
+            inside_body || inside_terminal,
+            "charging marker escaped battery silhouette at {x},{y}"
+        );
+        assert!(
+            !(4..=11).contains(&x) || !(5..=10).contains(&y),
+            "charging marker overlaps central digit at {x},{y}"
+        );
+    }
 }
 
 #[test]

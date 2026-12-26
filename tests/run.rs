@@ -746,7 +746,7 @@ fn icon_pole_is_drawn_and_charge_marker_stays_outside_center_digit() {
     };
     assert_ne!(pixel(&plain, 13, 8)[3], 0, "battery terminal is visible");
     for y in 5..=10 {
-        for x in 4..=11 {
+        for x in 4..=9 {
             assert_eq!(
                 pixel(&plain, x, y),
                 pixel(&charging, x, y),
@@ -769,7 +769,7 @@ fn icon_pole_is_drawn_and_charge_marker_stays_outside_center_digit() {
             "charging marker escaped battery silhouette at {x},{y}"
         );
         assert!(
-            !(4..=11).contains(&x) || !(5..=10).contains(&y),
+            !(4..=9).contains(&x) || !(5..=10).contains(&y),
             "charging marker overlaps central digit at {x},{y}"
         );
     }

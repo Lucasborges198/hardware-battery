@@ -108,6 +108,8 @@ jobs:
             [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr LoadLibraryEx(string file, IntPtr fileHandle, uint flags);
             [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool EnumResourceNames(IntPtr module, IntPtr type, EnumResNameProc callback, IntPtr parameter);
             [DllImport("kernel32.dll", SetLastError=true)] static extern bool FreeLibrary(IntPtr module);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr LoadImageW(IntPtr instance, IntPtr name, uint type, int cx, int cy, uint flags);
+            [DllImport("user32.dll", SetLastError=true)] static extern bool DestroyIcon(IntPtr icon);
             public static Dictionary<int,int> Count(string file) {
               var h=LoadLibraryEx(file,IntPtr.Zero,0x00000002|0x00000020);
               if(h==IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
@@ -124,9 +126,21 @@ jobs:
                 return result;
               } finally { FreeLibrary(h); }
             }
+            public static void VerifyIconSizes(string file) {
+              var h=LoadLibraryEx(file,IntPtr.Zero,0x00000002|0x00000020);
+              if(h==IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+              try {
+                foreach(int size in new int[]{16,32}) {
+                  var icon=LoadImageW(h,new IntPtr(1),1,size,size,0);
+                  if(icon==IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),$"LoadImageW icon resource 1 at {size}px failed");
+                  if(!DestroyIcon(icon)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),$"DestroyIcon at {size}px failed");
+                }
+              } finally { FreeLibrary(h); }
+            }
           }
           '@
           $resources = [PeResourceCheck]::Count($exe)
+          [PeResourceCheck]::VerifyIconSizes($exe)
           if ($resources[14] -lt 1) { throw 'Missing RT_GROUP_ICON resource.' }
           if ($resources[16] -lt 1) { throw 'Missing RT_VERSION (VS_VERSION_INFO) resource.' }
           if ($resources[24] -ne 1) { throw "Expected exactly one RT_MANIFEST resource, found $($resources[24])." }

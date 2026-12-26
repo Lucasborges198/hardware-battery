@@ -121,15 +121,7 @@ pub fn render_themed(
                     if digit_row & (1 << (6 - col)) != 0 {
                         let x = x0 + col as f32 * gw / 6.0;
                         let y = y0 + (6 - row) as f32 * gh / 7.0;
-                        paint_rect(
-                            &mut hi,
-                            n as usize,
-                            x,
-                            y,
-                            x + gw / 6.0 * 0.72,
-                            y + gh / 7.0 * 0.72,
-                            ink,
-                        )
+                        paint_rect(&mut hi, n as usize, x, y, x + gw / 6.0, y + gh / 7.0, ink)
                     }
                 }
             }
@@ -152,13 +144,13 @@ pub fn render_themed(
             &mut hi,
             n as usize,
             &[
-                (0.790, 0.340),
-                (0.770, 0.395),
-                (0.790, 0.395),
-                (0.775, 0.450),
+                (0.735, 0.335),
+                (0.690, 0.375),
+                (0.735, 0.375),
+                (0.700, 0.415),
             ],
-            0.025,
-            fill,
+            0.035,
+            ink,
         );
     }
     let mut rgba = vec![0u8; (n * n * 4) as usize];
@@ -320,6 +312,39 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn digits_and_charging_marker_keep_high_contrast_at_small_sizes() {
+        for size in [16, 32] {
+            for count in [0, 1, 2, 3, 4] {
+                let raster =
+                    render_themed(size, count, IconColor::Green, false, TaskbarTheme::Dark);
+                let bright = raster
+                    .rgba
+                    .chunks(4)
+                    .filter(|px| px[0] >= 180 && px[1] >= 180 && px[2] >= 180 && px[3] > 0)
+                    .count();
+                assert!(
+                    bright > if size == 16 { 8 } else { 24 },
+                    "digit {count} is washed out at {size}px"
+                );
+            }
+            let plain = render_themed(size, 1, IconColor::Green, false, TaskbarTheme::Dark);
+            let charged = render_themed(size, 1, IconColor::Green, true, TaskbarTheme::Dark);
+            let charge_ink_pixels = plain
+                .rgba
+                .chunks(4)
+                .zip(charged.rgba.chunks(4))
+                .filter(|(before, after)| {
+                    before != after && after[0] > 100 && after[1] > 170 && after[2] > 115
+                })
+                .count();
+            assert!(
+                charge_ink_pixels > 0,
+                "charging marker must use visible ink at {size}px"
+            );
         }
     }
 }

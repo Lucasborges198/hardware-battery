@@ -110,7 +110,7 @@ impl<T> DualSenseAdapter<T> {
         self.feature05_enabled.clone()
     }
 }
-#[allow(clippy::possible_missing_else)]
+#[allow(unknown_lints, clippy::possible_missing_else)]
 impl<T: crate::ports::HidTransportPort> crate::ports::DeviceSourcePort for DualSenseAdapter<T> {
     fn poll(&mut self, ctx: crate::ports::PollContext) -> crate::ports::SourceBatch {
         use crate::{

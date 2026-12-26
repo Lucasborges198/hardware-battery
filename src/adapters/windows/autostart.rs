@@ -127,7 +127,7 @@ impl WindowsAutostart {
         if rc != 0 {
             return Err(err("read autostart registry value"));
         }
-        #[allow(clippy::chunks_exact_to_as_chunks)]
+        #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
         let words = data[..len as usize]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))

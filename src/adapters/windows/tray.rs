@@ -151,7 +151,7 @@ unsafe fn append(menu: HMENU, flags: u32, label: &str, id: u32) {
     let w = label.encode_utf16().chain([0]).collect::<Vec<_>>();
     AppendMenuW(menu, flags, id as usize, w.as_ptr());
 }
-#[allow(clippy::chunks_exact_to_as_chunks)]
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 fn make_icon(rgba: &[u8], w: u32, h: u32) -> Result<HICON, PortError> {
     unsafe {
         let info = BITMAPINFO {

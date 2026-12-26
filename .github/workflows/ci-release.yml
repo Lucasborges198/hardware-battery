@@ -132,7 +132,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'dumpbin /dependents failed.' }
           $dlls = [regex]::Matches($imports, '(?im)^\s*([A-Za-z0-9_.+-]+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique
           if (-not $dlls) { throw 'Could not read imported DLL dependencies from dumpbin.' }
-          $allowed = '^(api-ms-win-|ext-ms-win-|kernel32\.dll$|kernelbase\.dll$|user32\.dll$|advapi32\.dll$|shell32\.dll$|comctl32\.dll$|gdi32\.dll$|ole32\.dll$|oleaut32\.dll$|setupapi\.dll$|hid\.dll$|cfgmgr32\.dll$|winmm\.dll$|bcrypt\.dll$|ntdll\.dll$|sechost\.dll$|version\.dll$|ucrtbase\.dll$|vcruntime140(?:_1)?\.dll$|msvcp_win\.dll$|rpcrt4\.dll$|shlwapi\.dll$|imm32\.dll$|dwmapi\.dll$|crypt32\.dll$|wintrust\.dll$)'
+          $allowed = '^(api-ms-win-|ext-ms-win-|kernel32\.dll$|kernelbase\.dll$|user32\.dll$|advapi32\.dll$|shell32\.dll$|comctl32\.dll$|gdi32\.dll$|ole32\.dll$|oleaut32\.dll$|setupapi\.dll$|hid\.dll$|cfgmgr32\.dll$|winmm\.dll$|bcrypt\.dll$|ntdll\.dll$|sechost\.dll$|version\.dll$|ucrtbase\.dll$|vcruntime140(?:_1)?\.dll$|msvcp_win\.dll$|rpcrt4\.dll$|shlwapi\.dll$|imm32\.dll$|dwmapi\.dll$|crypt32\.dll$|wintrust\.dll$|xinput1_4\.dll$|combase\.dll$|userenv\.dll$|ws2_32\.dll$|bcryptprimitives\.dll$)'
           $unexpected = @($dlls | Where-Object { $_ -notmatch $allowed })
           if ($unexpected.Count -gt 0) { throw "Non-allowlisted DLL dependencies: $($unexpected -join ', ')" }
           "DLL dependencies (Windows/UCRT allowlist): $($dlls -join ', ')"

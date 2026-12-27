@@ -591,6 +591,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex as TestMutex;
 
+    // Every native GUI/resource-count test serializes on this process-local lock.
     static NATIVE_TEST_LOCK: TestMutex<()> = TestMutex::new(());
 
     fn resource_counts() -> (u32, u32) {
@@ -697,11 +698,8 @@ mod tests {
     #[test]
     fn native_resource_probe_has_positive_and_invalid_handle_controls() {
         let _guard = NATIVE_TEST_LOCK.lock().unwrap();
+        use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
         use windows_sys::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS};
-        use windows_sys::Win32::{
-            Graphics::Gdi::{CreateCompatibleDC, DeleteDC},
-            UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu},
-        };
         let baseline = resource_counts();
         unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
@@ -717,20 +715,18 @@ mod tests {
                 "GDI control did not return"
             );
 
-            let menu = CreatePopupMenu();
-            assert!(
-                !menu.is_null(),
-                "USER positive control could not create menu"
-            );
+            let mut user_control =
+                Win32Tray::new().expect("USER positive control must create a real HWND");
             assert!(
                 resource_counts().1 > baseline.1,
-                "USER control did not increase"
+                "USER count did not increase after CreateWindowExW"
             );
-            assert_ne!(DestroyMenu(menu), 0);
+            user_control.remove();
+            drop(user_control);
             assert_eq!(
                 resource_counts().1,
                 baseline.1,
-                "USER control did not return"
+                "USER HWND control did not return to baseline"
             );
 
             windows_sys::Win32::Foundation::SetLastError(0);

@@ -82,7 +82,12 @@ pub fn render_themed(size: u32, state: VisualState, theme: TaskbarTheme) -> Rast
                 hi[i] = ink;
             }
             if let Some((x0, y0, x1, y1)) = fill_rect {
-                if px >= x0 && px <= x1 && py >= y0 && py <= y1 {
+                let radius = if state == VisualState::Connected {
+                    0.0625
+                } else {
+                    0.0
+                };
+                if rounded(px, py, x0, y0, x1, y1, radius) {
                     hi[i] = fill;
                 }
             }
@@ -209,6 +214,20 @@ mod tests {
                 assert_eq!(a, b);
                 assert_eq!(a.rgba.len(), size as usize * size as usize * 4);
             }
+        }
+    }
+
+    #[test]
+    fn connected_block_has_two_pixel_rounded_corners_at_32px() {
+        let raster = raster(VisualState::Connected, 32, TaskbarTheme::Dark);
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * raster.width as usize + x) * 4;
+            &raster.rgba[offset..offset + 4]
+        };
+        let green = [0x2d, 0x9b, 0x65, 0xff];
+        assert_eq!(pixel(12, 10), green);
+        for (x, y) in [(8, 10), (19, 10), (8, 21), (19, 21)] {
+            assert_ne!(pixel(x, y), green, "rounded corner at ({x}, {y})");
         }
     }
 

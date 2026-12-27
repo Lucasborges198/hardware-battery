@@ -36,6 +36,9 @@ const INITIAL_TOOLTIP: &str = "Hardware Battery — carregando dispositivos...";
 thread_local! {
     static MAKE_ICON_FAILURE: Cell<u8> = const { Cell::new(0) };
     static NOTIFY_FAILURE: Cell<Option<u32>> = const { Cell::new(None) };
+    static DESTROY_ICON_CALLS: Cell<u32> = const { Cell::new(0) };
+    static DESTROY_WINDOW_CALLS: Cell<u32> = const { Cell::new(0) };
+    static NOTIFY_DELETE_CALLS: Cell<u32> = const { Cell::new(0) };
 }
 #[cfg(test)]
 fn fail_make_icon_at(point: u8) -> bool {
@@ -50,6 +53,10 @@ fn fail_make_icon_at(point: u8) -> bool {
 }
 fn notify_icon(message: u32, data: &NOTIFYICONDATAW) -> bool {
     #[cfg(test)]
+    if message == NIM_DELETE {
+        NOTIFY_DELETE_CALLS.with(|count| count.set(count.get() + 1));
+    }
+    #[cfg(test)]
     if NOTIFY_FAILURE.with(|slot| {
         if slot.get() == Some(message) {
             slot.set(None);
@@ -61,6 +68,20 @@ fn notify_icon(message: u32, data: &NOTIFYICONDATAW) -> bool {
         return false;
     }
     unsafe { Shell_NotifyIconW(message, data) != 0 }
+}
+fn destroy_tray_icon(icon: HICON) {
+    #[cfg(test)]
+    DESTROY_ICON_CALLS.with(|count| count.set(count.get() + 1));
+    unsafe {
+        DestroyIcon(icon);
+    }
+}
+fn destroy_tray_window(hwnd: HWND) {
+    #[cfg(test)]
+    DESTROY_WINDOW_CALLS.with(|count| count.set(count.get() + 1));
+    unsafe {
+        DestroyWindow(hwnd);
+    }
 }
 const CMD_REFRESH: u32 = 1001;
 const CMD_SETTINGS: u32 = 1002;
@@ -285,6 +306,7 @@ pub struct Win32Tray {
     icon: HICON,
     tooltip: String,
     visual: Option<VisualKey>,
+    registered: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VisualKey {
@@ -389,7 +411,7 @@ impl Win32Tray {
             let icon = match make_icon(&raster.rgba, size, size) {
                 Ok(icon) => icon,
                 Err(error) => {
-                    DestroyWindow(hwnd);
+                    destroy_tray_window(hwnd);
                     return Err(error);
                 }
             };
@@ -397,15 +419,16 @@ impl Win32Tray {
                 hwnd,
                 icon,
                 tooltip: INITIAL_TOOLTIP.to_string(),
+                registered: false,
                 visual: Some(VisualKey {
                     state: VisualState::Disconnected,
                     size,
                     theme,
                 }),
             };
+            let mut tray = tray;
             if let Err(error) = tray.add() {
-                DestroyIcon(icon);
-                DestroyWindow(hwnd);
+                tray.remove();
                 return Err(error);
             }
             Ok(tray)
@@ -427,16 +450,19 @@ impl Win32Tray {
         d.szTip[..units.len()].copy_from_slice(&units);
         d
     }
-    fn add(&self) -> Result<(), PortError> {
+    fn add(&mut self) -> Result<(), PortError> {
         let mut d = self.data(crate::adapters::tray_contract::add_flags());
         d.uCallbackMessage = CALLBACK;
         if !notify_icon(NIM_ADD, &d) {
             return Err(err("NIM_ADD"));
         }
+        self.registered = true;
         d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         if !notify_icon(NIM_SETVERSION, &d) {
             d.uFlags = 0;
-            notify_icon(NIM_DELETE, &d);
+            if notify_icon(NIM_DELETE, &d) {
+                self.registered = false;
+            }
             return Err(err("NIM_SETVERSION"));
         }
         Ok(())
@@ -461,14 +487,10 @@ impl Win32Tray {
         let data = self.data_with_tooltip(crate::adapters::tray_contract::modify_flags(), tooltip);
         if !notify_icon(NIM_MODIFY, &data) {
             self.icon = previous;
-            unsafe {
-                DestroyIcon(candidate);
-            }
+            destroy_tray_icon(candidate);
             return Err(err("NIM_MODIFY"));
         }
-        unsafe {
-            DestroyIcon(previous);
-        }
+        destroy_tray_icon(previous);
         self.visual = Some(desired);
         self.tooltip = tooltip.to_string();
         Ok(())
@@ -496,14 +518,10 @@ impl Win32Tray {
             self.icon = candidate;
             if let Err(error) = self.add() {
                 self.icon = old;
-                unsafe {
-                    DestroyIcon(candidate);
-                }
+                destroy_tray_icon(candidate);
                 return Err(error);
             }
-            unsafe {
-                DestroyIcon(old);
-            }
+            destroy_tray_icon(old);
             self.visual = Some(desired);
             Ok(())
         } else {
@@ -546,17 +564,18 @@ impl TrayPort for Win32Tray {
         Ok(())
     }
     fn remove(&mut self) {
-        unsafe {
-            if !self.hwnd.is_null() {
-                let d = self.data(0);
-                notify_icon(NIM_DELETE, &d);
-                DestroyWindow(self.hwnd);
-                self.hwnd = std::ptr::null_mut();
-            }
-            if !self.icon.is_null() {
-                DestroyIcon(self.icon);
-                self.icon = std::ptr::null_mut();
-            }
+        if self.registered && !self.hwnd.is_null() {
+            let d = self.data(0);
+            notify_icon(NIM_DELETE, &d);
+            self.registered = false;
+        }
+        if !self.hwnd.is_null() {
+            destroy_tray_window(self.hwnd);
+            self.hwnd = std::ptr::null_mut();
+        }
+        if !self.icon.is_null() {
+            destroy_tray_icon(self.icon);
+            self.icon = std::ptr::null_mut();
         }
     }
 }
@@ -596,6 +615,20 @@ mod tests {
         MAKE_ICON_FAILURE.with(|slot| slot.set(point));
     }
 
+    fn reset_cleanup_counts() {
+        DESTROY_ICON_CALLS.with(|count| count.set(0));
+        DESTROY_WINDOW_CALLS.with(|count| count.set(0));
+        NOTIFY_DELETE_CALLS.with(|count| count.set(0));
+    }
+
+    fn cleanup_counts() -> (u32, u32, u32) {
+        (
+            DESTROY_ICON_CALLS.with(Cell::get),
+            DESTROY_WINDOW_CALLS.with(Cell::get),
+            NOTIFY_DELETE_CALLS.with(Cell::get),
+        )
+    }
+
     #[test]
     fn real_notifyicondata_has_initial_tip_and_showtip_flag() {
         let tray = Win32Tray {
@@ -603,6 +636,7 @@ mod tests {
             icon: std::ptr::null_mut(),
             tooltip: INITIAL_TOOLTIP.to_string(),
             visual: None,
+            registered: false,
         };
         let data = tray.data(crate::adapters::tray_contract::add_flags());
         assert_eq!(data.cbSize as usize, std::mem::size_of::<NOTIFYICONDATAW>());
@@ -737,6 +771,7 @@ mod tests {
             warm.remove();
         }
         let inactive_baseline = resource_counts();
+        reset_cleanup_counts();
         fail_next_notify(NIM_ADD);
         assert!(
             Win32Tray::new().is_err(),
@@ -747,6 +782,12 @@ mod tests {
             inactive_baseline,
             "NIM_ADD startup leaked"
         );
+        assert_eq!(
+            cleanup_counts(),
+            (1, 1, 0),
+            "NIM_ADD failure must release icon/window once and never delete an unadded icon"
+        );
+        reset_cleanup_counts();
         fail_next_notify(NIM_SETVERSION);
         assert!(
             Win32Tray::new().is_err(),
@@ -756,6 +797,11 @@ mod tests {
             resource_counts(),
             inactive_baseline,
             "NIM_SETVERSION startup leaked"
+        );
+        assert_eq!(
+            cleanup_counts(),
+            (1, 1, 1),
+            "NIM_SETVERSION failure must delete registration and release icon/window once"
         );
 
         // A zero return is valid only with a cleared last error; this handle is known-valid.
@@ -943,8 +989,14 @@ mod tests {
                 resource_counts()
             );
         }
+        reset_cleanup_counts();
         tray.remove();
         drop(tray);
+        assert_eq!(
+            cleanup_counts(),
+            (1, 1, 1),
+            "normal teardown and Drop must not double-release resources"
+        );
         assert_eq!(
             resource_counts(),
             inactive_baseline,

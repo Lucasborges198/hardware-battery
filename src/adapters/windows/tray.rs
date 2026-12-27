@@ -412,6 +412,9 @@ impl Win32Tray {
         }
     }
     fn data(&self, flags: u32) -> NOTIFYICONDATAW {
+        self.data_with_tooltip(flags, &self.tooltip)
+    }
+    fn data_with_tooltip(&self, flags: u32, tooltip: &str) -> NOTIFYICONDATAW {
         let mut d = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
@@ -420,7 +423,7 @@ impl Win32Tray {
             ..Default::default()
         };
         d.hIcon = self.icon;
-        let units = truncate_utf16(&self.tooltip, 127);
+        let units = truncate_utf16(tooltip, 127);
         d.szTip[..units.len()].copy_from_slice(&units);
         d
     }
@@ -438,7 +441,16 @@ impl Win32Tray {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn replace_visual(&mut self, desired: VisualKey) -> Result<(), PortError> {
+        let tooltip = self.tooltip.clone();
+        self.replace_visual_with_tooltip(desired, &tooltip)
+    }
+    fn replace_visual_with_tooltip(
+        &mut self,
+        desired: VisualKey,
+        tooltip: &str,
+    ) -> Result<(), PortError> {
         if self.visual == Some(desired) {
             return Ok(());
         }
@@ -446,7 +458,7 @@ impl Win32Tray {
         let candidate = make_icon(&raster.rgba, desired.size, desired.size)?;
         let previous = self.icon;
         self.icon = candidate;
-        let data = self.data(crate::adapters::tray_contract::modify_flags());
+        let data = self.data_with_tooltip(crate::adapters::tray_contract::modify_flags(), tooltip);
         if !notify_icon(NIM_MODIFY, &data) {
             self.icon = previous;
             unsafe {
@@ -458,6 +470,7 @@ impl Win32Tray {
             DestroyIcon(previous);
         }
         self.visual = Some(desired);
+        self.tooltip = tooltip.to_string();
         Ok(())
     }
     pub fn hwnd(&self) -> HWND {
@@ -500,16 +513,6 @@ impl Win32Tray {
 }
 impl TrayPort for Win32Tray {
     fn render(&mut self, m: &TrayViewModel) -> Result<(), PortError> {
-        self.tooltip = m.tooltip.clone();
-        if let Ok(mut menu) = MENU.lock() {
-            menu.0 = m
-                .lines
-                .iter()
-                .filter(|x| x.connected)
-                .map(|x| x.text.clone())
-                .collect();
-            menu.1 = m.autostart
-        }
         let size = tray_icon_size(self.hwnd);
         let theme = system_theme();
         let desired = VisualKey {
@@ -519,13 +522,26 @@ impl TrayPort for Win32Tray {
         };
         let visual_changed = icon_key_changed(self.visual, desired);
         if visual_changed {
-            return self.replace_visual(desired);
+            self.replace_visual_with_tooltip(desired, &m.tooltip)?;
+        } else {
+            let d = self.data_with_tooltip(
+                crate::adapters::tray_contract::NIF_TIP
+                    | crate::adapters::tray_contract::NIF_SHOWTIP,
+                &m.tooltip,
+            );
+            if !notify_icon(NIM_MODIFY, &d) {
+                return Err(err("NIM_MODIFY"));
+            }
+            self.tooltip = m.tooltip.clone();
         }
-        let d = self.data(
-            crate::adapters::tray_contract::NIF_TIP | crate::adapters::tray_contract::NIF_SHOWTIP,
-        );
-        if !notify_icon(NIM_MODIFY, &d) {
-            return Err(err("NIM_MODIFY"));
+        if let Ok(mut menu) = MENU.lock() {
+            menu.0 = m
+                .lines
+                .iter()
+                .filter(|x| x.connected)
+                .map(|x| x.text.clone())
+                .collect();
+            menu.1 = m.autostart;
         }
         Ok(())
     }
@@ -826,11 +842,43 @@ mod tests {
             autostart: false,
             refreshing: false,
         };
-        let text_icon = tray.icon;
         tray.render(&text_model(1, "Pad: 80%", false)).unwrap();
-        tray.render(&text_model(12, "Alias: Indisponível (Carregando)", true))
-            .unwrap();
-        assert_eq!(tray.icon, text_icon, "text-only updates replaced HICON");
+        let text_icon = tray.icon;
+        let text_visual = tray.visual;
+        let accepted_tooltip = tray.tooltip.clone();
+        let accepted_menu = MENU.lock().unwrap().clone();
+        let changed_text = text_model(12, "Alias: Indisponível (Carregando)", true);
+        fail_next_notify(NIM_MODIFY);
+        assert!(
+            tray.render(&changed_text).is_err(),
+            "text-only NIM_MODIFY failure must be reported"
+        );
+        assert_eq!(tray.icon, text_icon, "failed text update changed HICON");
+        assert_eq!(
+            tray.visual, text_visual,
+            "failed text update changed visual key"
+        );
+        assert_eq!(
+            tray.tooltip, accepted_tooltip,
+            "failed text update committed tooltip"
+        );
+        assert_eq!(
+            *MENU.lock().unwrap(),
+            accepted_menu,
+            "failed text update committed menu contents"
+        );
+        tray.render(&changed_text)
+            .expect("text-only update should recover with current data");
+        assert_eq!(tray.icon, text_icon, "text-only update replaced HICON");
+        assert_eq!(
+            tray.visual, text_visual,
+            "text-only update changed visual key"
+        );
+        assert_eq!(tray.tooltip, changed_text.tooltip);
+        assert_eq!(
+            *MENU.lock().unwrap(),
+            (vec!["Alias: Indisponível (Carregando)".to_string()], false)
+        );
 
         for batch in 0..3 {
             for cycle in 0..100 {

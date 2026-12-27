@@ -608,6 +608,28 @@ mod tests {
         unsafe { (count(GR_GDIOBJECTS), count(GR_USEROBJECTS)) }
     }
 
+    fn stable_resource_counts() -> (u32, u32) {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stable_for = Duration::from_millis(250);
+        let mut previous = resource_counts();
+        let mut unchanged_since = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let current = resource_counts();
+            if current != previous {
+                previous = current;
+                unchanged_since = Instant::now();
+            } else if unchanged_since.elapsed() >= stable_for {
+                return current;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "GUI resource counts did not stabilize: last={previous:?}"
+            );
+        }
+    }
+
     fn fail_next_notify(message: u32) {
         NOTIFY_FAILURE.with(|slot| slot.set(Some(message)));
     }
@@ -700,7 +722,11 @@ mod tests {
         let _guard = NATIVE_TEST_LOCK.lock().unwrap();
         use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
         use windows_sys::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS};
-        let baseline = resource_counts();
+        let mut warmup =
+            Win32Tray::new().expect("GUI warmup must create a real HWND and tray icon");
+        warmup.remove();
+        drop(warmup);
+        let baseline = stable_resource_counts();
         unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             assert!(!dc.is_null(), "GDI positive control could not create DC");
@@ -710,7 +736,7 @@ mod tests {
             );
             assert_ne!(DeleteDC(dc), 0);
             assert_eq!(
-                resource_counts().0,
+                stable_resource_counts().0,
                 baseline.0,
                 "GDI control did not return"
             );
@@ -723,9 +749,9 @@ mod tests {
             );
             user_control.remove();
             drop(user_control);
+            let after_user_control = stable_resource_counts();
             assert_eq!(
-                resource_counts().1,
-                baseline.1,
+                after_user_control.1, baseline.1,
                 "USER HWND control did not return to baseline"
             );
 

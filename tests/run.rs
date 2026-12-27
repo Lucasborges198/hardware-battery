@@ -100,9 +100,9 @@ fn dualsense_bt_crc_and_short_report() {
 }
 #[test]
 fn icon_has_dimensions_distinct_counts_and_charge_marker() {
-    let a = icon::render(24, 1, icon::IconColor::Green, false);
-    let b = icon::render(24, 2, icon::IconColor::Green, false);
-    let c = icon::render(24, 1, icon::IconColor::Green, true);
+    let a = icon::render(24, icon::VisualState::Connected);
+    let b = icon::render(24, icon::VisualState::Disconnected);
+    let c = icon::render(24, icon::VisualState::LowBattery);
     assert_eq!(a.rgba.len(), 24 * 24 * 4);
     assert_ne!(a.rgba, b.rgba);
     assert_ne!(a.rgba, c.rgba);
@@ -721,48 +721,17 @@ fn probe_output_lists_only_sanitized_hid_metadata_and_xinput_slots() {
 }
 
 #[test]
-fn icon_color_threshold_boundaries_and_ten_plus_are_stable() {
-    use icon::{color_for, IconColor};
-    assert_eq!(color_for(None, 20), IconColor::Gray);
-    assert_eq!(color_for(Some(5), 5), IconColor::Red);
-    assert_eq!(color_for(Some(20), 20), IconColor::Red);
-    assert_eq!(color_for(Some(21), 20), IconColor::Yellow);
-    assert_eq!(color_for(Some(50), 20), IconColor::Yellow);
-    assert_eq!(color_for(Some(51), 20), IconColor::Green);
-    for count in [0, 1, 2, 3, 10, 99] {
-        let a = icon::render(16, count, IconColor::Green, false);
-        assert_eq!(a.rgba.len(), 16 * 16 * 4);
-        assert!(a.rgba.iter().any(|x| *x != 0));
-    }
-}
-
-#[test]
-fn icon_pole_is_drawn_and_charge_marker_stays_outside_center_digit() {
-    let plain = icon::render(16, 8, icon::IconColor::Green, false);
-    let charging = icon::render(16, 8, icon::IconColor::Green, true);
-    let pixel = |r: &icon::Raster, x: usize, y: usize| {
-        let i = (y * r.width as usize + x) * 4;
-        [r.rgba[i], r.rgba[i + 1], r.rgba[i + 2], r.rgba[i + 3]]
-    };
-    assert_ne!(pixel(&plain, 13, 8)[3], 0, "battery terminal is visible");
-    let charge_pixels: Vec<_> = (0..16)
-        .flat_map(|y| (0..16).map(move |x| (x, y)))
-        .filter(|&(x, y)| x >= 10 && pixel(&plain, x, y) != pixel(&charging, x, y))
-        .collect();
-    assert!(!charge_pixels.is_empty(), "charging marker is visible");
-    for &(x, y) in &charge_pixels {
-        let px = (x as f32 + 0.5) / 16.0;
-        let py = 1.0 - (y as f32 + 0.5) / 16.0;
-        let inside_body = (0.12..=0.82).contains(&px) && (0.22..=0.78).contains(&py);
-        let inside_terminal = (0.82..=0.92).contains(&px) && (0.4..=0.6).contains(&py);
-        assert!(
-            inside_body || inside_terminal,
-            "charging marker escaped battery silhouette at {x},{y}"
-        );
-        assert!(
-            !(4..=9).contains(&x) || !(5..=10).contains(&y),
-            "charging marker overlaps central digit at {x},{y}"
-        );
+fn approved_icon_states_ignore_count_and_charging_details() {
+    use icon::{TaskbarTheme, VisualState};
+    for size in [16, 20, 24, 32] {
+        for theme in [TaskbarTheme::Light, TaskbarTheme::Dark] {
+            let disconnected = icon::render_themed(size, VisualState::Disconnected, theme);
+            let connected = icon::render_themed(size, VisualState::Connected, theme);
+            let low = icon::render_themed(size, VisualState::LowBattery, theme);
+            assert_eq!(disconnected.width, size);
+            assert_ne!(disconnected.rgba, connected.rgba);
+            assert_ne!(connected.rgba, low.rgba);
+        }
     }
 }
 
@@ -956,6 +925,144 @@ fn tray_severity_uses_band_edges_and_all_threshold_boundaries() {
         );
         assert_eq!(m.icon_severity, want);
     }
+}
+
+#[test]
+fn icon_projection_obeys_presence_precedence_and_ignores_text_only_details() {
+    use hardware_battery::application::tray_model::TraySeverity;
+    use icon::VisualState;
+    let cfg = AppConfig {
+        low_battery_percent: 20,
+        ..AppConfig::default()
+    };
+    let device = |index: usize| DeviceDescriptor {
+        id: format!("d{index}"),
+        kind: DeviceKind::Gamepad,
+        default_name: format!("Pad {index}"),
+        identity_confidence: IdentityConfidence::Stable,
+        transport: Transport::Usb,
+    };
+    let reading = |index: usize, presence, level, charge| BatteryReading {
+        id: format!("d{index}"),
+        presence,
+        level,
+        charge,
+        observed_at_ms: 0,
+    };
+    let devices: Vec<_> = (0..12).map(device).collect();
+
+    let residual_low = tray_model::project(
+        &[reading(
+            0,
+            Presence::Disconnected,
+            BatteryLevel::Exact(5),
+            ChargeState::OnBattery,
+        )],
+        &devices,
+        &cfg,
+        false,
+    );
+    assert_eq!(residual_low.connected_count, 0);
+    assert_eq!(
+        icon::state_for_tray(residual_low.connected_count, residual_low.icon_severity),
+        VisualState::Disconnected
+    );
+
+    for count in [1, 2, 3, 10, 12] {
+        let readings: Vec<_> = (0..count)
+            .map(|index| {
+                reading(
+                    index,
+                    Presence::Connected,
+                    BatteryLevel::Exact(70),
+                    ChargeState::OnBattery,
+                )
+            })
+            .collect();
+        let model = tray_model::project(&readings, &devices, &cfg, false);
+        assert_eq!(model.connected_count, count);
+        assert_eq!(
+            icon::state_for_tray(model.connected_count, model.icon_severity),
+            VisualState::Connected
+        );
+    }
+
+    let unavailable: Vec<_> = (0..3)
+        .map(|index| {
+            reading(
+                index,
+                Presence::Connected,
+                BatteryLevel::Unavailable,
+                ChargeState::WiredUnknown,
+            )
+        })
+        .collect();
+    let unavailable_model = tray_model::project(&unavailable, &devices, &cfg, false);
+    assert_eq!(unavailable_model.icon_severity, TraySeverity::Gray);
+    assert_eq!(
+        icon::state_for_tray(
+            unavailable_model.connected_count,
+            unavailable_model.icon_severity
+        ),
+        VisualState::Connected
+    );
+    assert!(unavailable_model.tooltip.contains("Indisponível"));
+
+    let low_while_charging = tray_model::project(
+        &[reading(
+            0,
+            Presence::Connected,
+            BatteryLevel::Exact(20),
+            ChargeState::Charging,
+        )],
+        &devices,
+        &cfg,
+        false,
+    );
+    assert_eq!(low_while_charging.icon_severity, TraySeverity::Red);
+    assert_eq!(
+        icon::state_for_tray(
+            low_while_charging.connected_count,
+            low_while_charging.icon_severity
+        ),
+        VisualState::LowBattery
+    );
+    assert!(low_while_charging.tooltip.contains("Carregando"));
+
+    let healthy = tray_model::project(
+        &[reading(
+            1,
+            Presence::Connected,
+            BatteryLevel::Exact(80),
+            ChargeState::OnBattery,
+        )],
+        &devices,
+        &cfg,
+        false,
+    );
+    let disconnected = tray_model::project(&[], &devices, &cfg, false);
+    let reconnected = tray_model::project(
+        &[reading(
+            2,
+            Presence::Connected,
+            BatteryLevel::Exact(80),
+            ChargeState::OnBattery,
+        )],
+        &devices,
+        &cfg,
+        false,
+    );
+    let transition = [low_while_charging, healthy, disconnected, reconnected]
+        .map(|model| icon::state_for_tray(model.connected_count, model.icon_severity));
+    assert_eq!(
+        transition,
+        [
+            VisualState::LowBattery,
+            VisualState::Connected,
+            VisualState::Disconnected,
+            VisualState::Connected,
+        ]
+    );
 }
 
 #[test]

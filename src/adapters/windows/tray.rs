@@ -1,11 +1,13 @@
 use crate::{
     adapters::{
-        icon::{self, IconColor},
+        icon::{self, TaskbarTheme, VisualState},
         windows::notifications::truncate_utf16,
     },
     application::tray_model::TrayViewModel,
     ports::{PortError, PortErrorKind, TrayPort},
 };
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Mutex,
@@ -30,6 +32,36 @@ use windows_sys::Win32::{
 const CALLBACK: u32 = WM_APP + 11;
 const ID: u32 = 1;
 const INITIAL_TOOLTIP: &str = "Hardware Battery — carregando dispositivos...";
+#[cfg(test)]
+thread_local! {
+    static MAKE_ICON_FAILURE: Cell<u8> = const { Cell::new(0) };
+    static NOTIFY_FAILURE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+#[cfg(test)]
+fn fail_make_icon_at(point: u8) -> bool {
+    MAKE_ICON_FAILURE.with(|slot| {
+        if slot.get() == point {
+            slot.set(0);
+            true
+        } else {
+            false
+        }
+    })
+}
+fn notify_icon(message: u32, data: &NOTIFYICONDATAW) -> bool {
+    #[cfg(test)]
+    if NOTIFY_FAILURE.with(|slot| {
+        if slot.get() == Some(message) {
+            slot.set(None);
+            true
+        } else {
+            false
+        }
+    }) {
+        return false;
+    }
+    unsafe { Shell_NotifyIconW(message, data) != 0 }
+}
 const CMD_REFRESH: u32 = 1001;
 const CMD_SETTINGS: u32 = 1002;
 const CMD_AUTOSTART: u32 = 1003;
@@ -155,6 +187,13 @@ unsafe fn append(menu: HMENU, flags: u32, label: &str, id: u32) {
 #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 fn make_icon(rgba: &[u8], w: u32, h: u32) -> Result<HICON, PortError> {
     unsafe {
+        if w == 0 || h == 0 || rgba.len() != w as usize * h as usize * 4 {
+            return Err(PortError {
+                kind: PortErrorKind::InvalidFrame,
+                operation: "make_icon dimensions",
+                retryable: false,
+            });
+        }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -167,9 +206,18 @@ fn make_icon(rgba: &[u8], w: u32, h: u32) -> Result<HICON, PortError> {
             },
             ..Default::default()
         };
+        #[cfg(test)]
+        if fail_make_icon_at(1) {
+            return Err(err("GetDC icon"));
+        }
         let dc = GetDC(std::ptr::null_mut());
         if dc.is_null() {
             return Err(err("GetDC icon"));
+        }
+        #[cfg(test)]
+        if fail_make_icon_at(2) {
+            ReleaseDC(std::ptr::null_mut(), dc);
+            return Err(err("CreateDIBSection"));
         }
         let mut bits = std::ptr::null_mut();
         let color = CreateDIBSection(
@@ -181,8 +229,16 @@ fn make_icon(rgba: &[u8], w: u32, h: u32) -> Result<HICON, PortError> {
             0,
         );
         ReleaseDC(std::ptr::null_mut(), dc);
-        if color.is_null() || bits.is_null() {
+        if color.is_null() {
             return Err(err("CreateDIBSection"));
+        }
+        #[cfg(test)]
+        if fail_make_icon_at(3) {
+            bits = std::ptr::null_mut();
+        }
+        if bits.is_null() {
+            DeleteObject(color);
+            return Err(err("CreateDIBSection bits"));
         }
         let dst = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize);
         for (src, d) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
@@ -191,10 +247,21 @@ fn make_icon(rgba: &[u8], w: u32, h: u32) -> Result<HICON, PortError> {
         // A monochrome AND mask must be initialized even when the color DIB
         // carries an alpha channel; a null source leaves undefined pixels.
         let mask_bits = vec![0u8; (w as usize).div_ceil(16) * 2 * h as usize];
+        #[cfg(test)]
+        if fail_make_icon_at(4) {
+            DeleteObject(color);
+            return Err(err("CreateBitmap icon mask"));
+        }
         let mask = CreateBitmap(w as i32, h as i32, 1, 1, mask_bits.as_ptr().cast());
         if mask.is_null() {
             DeleteObject(color);
             return Err(err("CreateBitmap icon mask"));
+        }
+        #[cfg(test)]
+        if fail_make_icon_at(5) {
+            DeleteObject(mask);
+            DeleteObject(color);
+            return Err(err("CreateIconIndirect"));
         }
         let ii = ICONINFO {
             fIcon: 1,
@@ -217,7 +284,16 @@ pub struct Win32Tray {
     pub hwnd: HWND,
     icon: HICON,
     tooltip: String,
-    visual: Option<(usize, IconColor, bool, u32, icon::TaskbarTheme)>,
+    visual: Option<VisualKey>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VisualKey {
+    state: VisualState,
+    size: u32,
+    theme: TaskbarTheme,
+}
+fn icon_key_changed(current: Option<VisualKey>, desired: VisualKey) -> bool {
+    current != Some(desired)
 }
 fn system_theme() -> icon::TaskbarTheme {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -309,15 +385,29 @@ impl Win32Tray {
             TASKBAR_MSG.store(RegisterWindowMessageW(task.as_ptr()), Ordering::Release);
             let theme = system_theme();
             let size = tray_icon_size(hwnd);
-            let raster = icon::render_themed(size, 0, IconColor::Gray, false, theme);
-            let icon = make_icon(&raster.rgba, size, size)?;
+            let raster = icon::render_themed(size, VisualState::Disconnected, theme);
+            let icon = match make_icon(&raster.rgba, size, size) {
+                Ok(icon) => icon,
+                Err(error) => {
+                    DestroyWindow(hwnd);
+                    return Err(error);
+                }
+            };
             let tray = Self {
                 hwnd,
                 icon,
                 tooltip: INITIAL_TOOLTIP.to_string(),
-                visual: Some((0, IconColor::Gray, false, size, theme)),
+                visual: Some(VisualKey {
+                    state: VisualState::Disconnected,
+                    size,
+                    theme,
+                }),
             };
-            tray.add()?;
+            if let Err(error) = tray.add() {
+                DestroyIcon(icon);
+                DestroyWindow(hwnd);
+                return Err(error);
+            }
             Ok(tray)
         }
     }
@@ -335,32 +425,59 @@ impl Win32Tray {
         d
     }
     fn add(&self) -> Result<(), PortError> {
-        unsafe {
-            let mut d = self.data(crate::adapters::tray_contract::add_flags());
-            d.uCallbackMessage = CALLBACK;
-            if Shell_NotifyIconW(NIM_ADD, &d) == 0 {
-                return Err(err("NIM_ADD"));
-            }
-            d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            if Shell_NotifyIconW(NIM_SETVERSION, &d) == 0 {
-                d.uFlags = 0;
-                Shell_NotifyIconW(NIM_DELETE, &d);
-                return Err(err("NIM_SETVERSION"));
-            }
-            Ok(())
+        let mut d = self.data(crate::adapters::tray_contract::add_flags());
+        d.uCallbackMessage = CALLBACK;
+        if !notify_icon(NIM_ADD, &d) {
+            return Err(err("NIM_ADD"));
         }
+        d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        if !notify_icon(NIM_SETVERSION, &d) {
+            d.uFlags = 0;
+            notify_icon(NIM_DELETE, &d);
+            return Err(err("NIM_SETVERSION"));
+        }
+        Ok(())
+    }
+    fn replace_visual(&mut self, desired: VisualKey) -> Result<(), PortError> {
+        if self.visual == Some(desired) {
+            return Ok(());
+        }
+        let raster = icon::render_themed(desired.size, desired.state, desired.theme);
+        let candidate = make_icon(&raster.rgba, desired.size, desired.size)?;
+        let previous = self.icon;
+        self.icon = candidate;
+        let data = self.data(crate::adapters::tray_contract::modify_flags());
+        if !notify_icon(NIM_MODIFY, &data) {
+            self.icon = previous;
+            unsafe {
+                DestroyIcon(candidate);
+            }
+            return Err(err("NIM_MODIFY"));
+        }
+        unsafe {
+            DestroyIcon(previous);
+        }
+        self.visual = Some(desired);
+        Ok(())
     }
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
     pub fn restore(&mut self) -> Result<(), PortError> {
-        let (count, color, charging, old_size, old_theme) =
-            self.visual
-                .unwrap_or((0, IconColor::Gray, false, 16, icon::TaskbarTheme::Dark));
+        let previous = self.visual.unwrap_or(VisualKey {
+            state: VisualState::Disconnected,
+            size: 16,
+            theme: TaskbarTheme::Dark,
+        });
         let size = tray_icon_size(self.hwnd);
         let theme = system_theme();
-        if (size, theme) != (old_size, old_theme) {
-            let raster = icon::render_themed(size, count, color, charging, theme);
+        let desired = VisualKey {
+            state: previous.state,
+            size,
+            theme,
+        };
+        if desired != previous {
+            let raster = icon::render_themed(size, desired.state, theme);
             let candidate = make_icon(&raster.rgba, size, size)?;
             let old = self.icon;
             self.icon = candidate;
@@ -374,7 +491,7 @@ impl Win32Tray {
             unsafe {
                 DestroyIcon(old);
             }
-            self.visual = Some((count, color, charging, size, theme));
+            self.visual = Some(desired);
             Ok(())
         } else {
             self.add()
@@ -393,46 +510,22 @@ impl TrayPort for Win32Tray {
                 .collect();
             menu.1 = m.autostart
         }
-        let color = match m.icon_severity {
-            crate::application::tray_model::TraySeverity::Gray => IconColor::Gray,
-            crate::application::tray_model::TraySeverity::Green => IconColor::Green,
-            crate::application::tray_model::TraySeverity::Yellow => IconColor::Yellow,
-            crate::application::tray_model::TraySeverity::Red => IconColor::Red,
-        };
-        let charging = m.lines.iter().any(|x| x.connected && x.charging);
         let size = tray_icon_size(self.hwnd);
         let theme = system_theme();
-        let desired = (m.connected_count, color, charging, size, theme);
-        let visual_changed = self.visual != Some(desired);
-        let candidate = if visual_changed {
-            let raster = icon::render_themed(size, m.connected_count, color, charging, theme);
-            Some(make_icon(&raster.rgba, size, size)?)
-        } else {
-            None
+        let desired = VisualKey {
+            state: icon::state_for_tray(m.connected_count, m.icon_severity),
+            size,
+            theme,
         };
-        let old = self.icon;
-        if let Some(new) = candidate {
-            self.icon = new;
+        let visual_changed = icon_key_changed(self.visual, desired);
+        if visual_changed {
+            return self.replace_visual(desired);
         }
-        unsafe {
-            let flags = if visual_changed {
-                crate::adapters::tray_contract::modify_flags()
-            } else {
-                crate::adapters::tray_contract::NIF_TIP
-                    | crate::adapters::tray_contract::NIF_SHOWTIP
-            };
-            let d = self.data(flags);
-            if Shell_NotifyIconW(NIM_MODIFY, &d) == 0 {
-                self.icon = old;
-                if let Some(new) = candidate {
-                    DestroyIcon(new);
-                }
-                return Err(err("NIM_MODIFY"));
-            }
-            if candidate.is_some() {
-                DestroyIcon(old);
-                self.visual = Some(desired);
-            }
+        let d = self.data(
+            crate::adapters::tray_contract::NIF_TIP | crate::adapters::tray_contract::NIF_SHOWTIP,
+        );
+        if !notify_icon(NIM_MODIFY, &d) {
+            return Err(err("NIM_MODIFY"));
         }
         Ok(())
     }
@@ -440,7 +533,7 @@ impl TrayPort for Win32Tray {
         unsafe {
             if !self.hwnd.is_null() {
                 let d = self.data(0);
-                Shell_NotifyIconW(NIM_DELETE, &d);
+                notify_icon(NIM_DELETE, &d);
                 DestroyWindow(self.hwnd);
                 self.hwnd = std::ptr::null_mut();
             }
@@ -452,9 +545,40 @@ impl TrayPort for Win32Tray {
     }
 }
 
+impl Drop for Win32Tray {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as TestMutex;
+
+    static NATIVE_TEST_LOCK: TestMutex<()> = TestMutex::new(());
+
+    fn resource_counts() -> (u32, u32) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
+        };
+        unsafe fn count(flag: u32) -> u32 {
+            windows_sys::Win32::Foundation::SetLastError(0);
+            let count = GetGuiResources(GetCurrentProcess(), flag);
+            let error = GetLastError();
+            assert!(count != 0 || error == 0, "GetGuiResources failed: {error}");
+            count
+        }
+        unsafe { (count(GR_GDIOBJECTS), count(GR_USEROBJECTS)) }
+    }
+
+    fn fail_next_notify(message: u32) {
+        NOTIFY_FAILURE.with(|slot| slot.set(Some(message)));
+    }
+
+    fn fail_next_make_icon(point: u8) {
+        MAKE_ICON_FAILURE.with(|slot| slot.set(point));
+    }
 
     #[test]
     fn real_notifyicondata_has_initial_tip_and_showtip_flag() {
@@ -473,10 +597,326 @@ mod tests {
 
     #[test]
     fn make_icon_returns_a_destroyable_gdi_icon() {
-        let raster = icon::render(16, 1, IconColor::Green, false);
+        let _guard = NATIVE_TEST_LOCK.lock().unwrap();
+        let raster = icon::render(16, VisualState::Connected);
         let handle = make_icon(&raster.rgba, raster.width, raster.height)
             .expect("CreateIconIndirect should succeed on Windows");
         assert!(!handle.is_null());
         assert_ne!(unsafe { DestroyIcon(handle) }, 0);
+    }
+
+    #[test]
+    fn visual_key_ignores_text_count_and_charging_when_state_is_unchanged() {
+        let key = VisualKey {
+            state: VisualState::Connected,
+            size: 16,
+            theme: TaskbarTheme::Dark,
+        };
+        assert!(!icon_key_changed(Some(key), key));
+        assert!(icon_key_changed(Some(key), VisualKey { size: 20, ..key }));
+        assert!(icon_key_changed(
+            Some(key),
+            VisualKey {
+                state: VisualState::LowBattery,
+                ..key
+            }
+        ));
+    }
+
+    #[test]
+    fn product_precedence_uses_count_then_red_severity_only() {
+        use crate::application::tray_model::TraySeverity;
+        assert_eq!(
+            icon::state_for_tray(0, TraySeverity::Red),
+            VisualState::Disconnected
+        );
+        assert_eq!(
+            icon::state_for_tray(1, TraySeverity::Gray),
+            VisualState::Connected
+        );
+        assert_eq!(
+            icon::state_for_tray(12, TraySeverity::Yellow),
+            VisualState::Connected
+        );
+        assert_eq!(
+            icon::state_for_tray(1, TraySeverity::Red),
+            VisualState::LowBattery
+        );
+    }
+
+    #[test]
+    fn native_resource_probe_has_positive_and_invalid_handle_controls() {
+        let _guard = NATIVE_TEST_LOCK.lock().unwrap();
+        use windows_sys::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS};
+        use windows_sys::Win32::{
+            Graphics::Gdi::{CreateCompatibleDC, DeleteDC},
+            UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu},
+        };
+        let baseline = resource_counts();
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!dc.is_null(), "GDI positive control could not create DC");
+            assert!(
+                resource_counts().0 > baseline.0,
+                "GDI control did not increase"
+            );
+            assert_ne!(DeleteDC(dc), 0);
+            assert_eq!(
+                resource_counts().0,
+                baseline.0,
+                "GDI control did not return"
+            );
+
+            let menu = CreatePopupMenu();
+            assert!(
+                !menu.is_null(),
+                "USER positive control could not create menu"
+            );
+            assert!(
+                resource_counts().1 > baseline.1,
+                "USER control did not increase"
+            );
+            assert_ne!(DestroyMenu(menu), 0);
+            assert_eq!(
+                resource_counts().1,
+                baseline.1,
+                "USER control did not return"
+            );
+
+            windows_sys::Win32::Foundation::SetLastError(0);
+            assert_eq!(GetGuiResources(std::ptr::null_mut(), GR_GDIOBJECTS), 0);
+            assert_ne!(
+                GetLastError(),
+                0,
+                "invalid process handle needs error control"
+            );
+        }
+    }
+
+    #[test]
+    fn native_hicon_and_tray_cycles_balance_resources_and_rollback_failures() {
+        let _guard = NATIVE_TEST_LOCK.lock().unwrap();
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS,
+        };
+        let states = [
+            VisualState::Disconnected,
+            VisualState::Connected,
+            VisualState::LowBattery,
+        ];
+        let sizes = [16, 20, 24, 32];
+        let themes = [TaskbarTheme::Light, TaskbarTheme::Dark];
+
+        // Warm the window class, GDI creation paths and notification shell before fixing baseline.
+        {
+            let mut warm = Win32Tray::new().expect("Windows notification shell must initialize");
+            for state in states {
+                warm.replace_visual(VisualKey {
+                    state,
+                    size: 16,
+                    theme: TaskbarTheme::Dark,
+                })
+                .unwrap();
+            }
+            warm.remove();
+        }
+        let inactive_baseline = resource_counts();
+        fail_next_notify(NIM_ADD);
+        assert!(
+            Win32Tray::new().is_err(),
+            "NIM_ADD injection must fail startup"
+        );
+        assert_eq!(
+            resource_counts(),
+            inactive_baseline,
+            "NIM_ADD startup leaked"
+        );
+        fail_next_notify(NIM_SETVERSION);
+        assert!(
+            Win32Tray::new().is_err(),
+            "NIM_SETVERSION injection must fail startup"
+        );
+        assert_eq!(
+            resource_counts(),
+            inactive_baseline,
+            "NIM_SETVERSION startup leaked"
+        );
+
+        // A zero return is valid only with a cleared last error; this handle is known-valid.
+        unsafe {
+            windows_sys::Win32::Foundation::SetLastError(0);
+            let positive = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            assert!(positive != 0 || GetLastError() == 0);
+        }
+
+        let mut tray = Win32Tray::new().expect("Windows notification shell must initialize");
+        let active_baseline = resource_counts();
+        let accepted_icon = tray.icon;
+        let accepted_visual = tray.visual;
+        for point in 1..=5 {
+            fail_next_make_icon(point);
+            let target = VisualKey {
+                state: VisualState::LowBattery,
+                size: 24,
+                theme: TaskbarTheme::Light,
+            };
+            assert!(
+                tray.replace_visual(target).is_err(),
+                "failure point {point}"
+            );
+            assert_eq!(
+                tray.icon, accepted_icon,
+                "failed candidate replaced accepted HICON"
+            );
+            assert_eq!(
+                tray.visual, accepted_visual,
+                "failed candidate changed visual key"
+            );
+            assert_eq!(
+                resource_counts(),
+                active_baseline,
+                "failure point {point} leaked"
+            );
+        }
+
+        fail_next_notify(NIM_MODIFY);
+        let changed = VisualKey {
+            state: VisualState::LowBattery,
+            size: 24,
+            theme: TaskbarTheme::Light,
+        };
+        assert!(tray.replace_visual(changed).is_err());
+        assert_eq!(tray.icon, accepted_icon);
+        assert_eq!(tray.visual, accepted_visual);
+        assert_eq!(
+            resource_counts(),
+            active_baseline,
+            "NIM_MODIFY failure leaked"
+        );
+        tray.replace_visual(changed).unwrap();
+        let after_recovery = tray.icon;
+        assert_ne!(after_recovery, accepted_icon);
+
+        fail_next_notify(NIM_ADD);
+        assert!(tray.add().is_err());
+        assert_eq!(tray.icon, after_recovery);
+        assert_eq!(tray.visual, Some(changed));
+        let delete_data = tray.data(0);
+        assert!(notify_icon(NIM_DELETE, &delete_data));
+        fail_next_notify(NIM_SETVERSION);
+        assert!(tray.add().is_err());
+        assert_eq!(tray.icon, after_recovery);
+        assert_eq!(tray.visual, Some(changed));
+        tray.restore().unwrap();
+
+        let text_model = |count, tooltip: &str, charging| TrayViewModel {
+            connected_count: count,
+            icon_percent: Some(80),
+            low_threshold_percent: 20,
+            icon_severity: crate::application::tray_model::TraySeverity::Green,
+            lines: vec![crate::application::tray_model::TrayLine {
+                id: "test".into(),
+                name: "Pad".into(),
+                text: tooltip.into(),
+                connected: true,
+                percent: Some(80),
+                charging,
+            }],
+            tooltip: tooltip.into(),
+            autostart: false,
+            refreshing: false,
+        };
+        let text_icon = tray.icon;
+        tray.render(&text_model(1, "Pad: 80%", false)).unwrap();
+        tray.render(&text_model(12, "Alias: Indisponível (Carregando)", true))
+            .unwrap();
+        assert_eq!(tray.icon, text_icon, "text-only updates replaced HICON");
+
+        for batch in 0..3 {
+            for cycle in 0..100 {
+                for state in states {
+                    for size in sizes {
+                        for theme in themes {
+                            tray.replace_visual(VisualKey { state, size, theme })
+                                .unwrap();
+                        }
+                    }
+                }
+                fail_next_make_icon((cycle % 5 + 1) as u8);
+                let failed_candidate = VisualKey {
+                    state: VisualState::Disconnected,
+                    size: 20,
+                    theme: TaskbarTheme::Light,
+                };
+                assert!(tray.replace_visual(failed_candidate).is_err());
+                match cycle % 30 {
+                    0 => {
+                        fail_next_notify(NIM_ADD);
+                        assert!(tray.add().is_err());
+                    }
+                    1 => {
+                        let delete_data = tray.data(0);
+                        assert!(notify_icon(NIM_DELETE, &delete_data));
+                        fail_next_notify(NIM_SETVERSION);
+                        assert!(tray.add().is_err());
+                        tray.restore().unwrap();
+                    }
+                    2 => {
+                        fail_next_notify(NIM_MODIFY);
+                        let failed = VisualKey {
+                            state: VisualState::Connected,
+                            size: 24,
+                            theme: TaskbarTheme::Light,
+                        };
+                        assert!(tray.replace_visual(failed).is_err());
+                    }
+                    _ => {}
+                }
+                if cycle % 2 == 0 {
+                    tray.render(&text_model(1, "Pad: 80%", false)).unwrap();
+                } else {
+                    tray.render(&text_model(12, "Alias: 80% (Carregando)", true))
+                        .unwrap();
+                }
+            }
+            tray.replace_visual(VisualKey {
+                state: VisualState::Connected,
+                size: 16,
+                theme: TaskbarTheme::Dark,
+            })
+            .unwrap();
+            assert_eq!(
+                resource_counts(),
+                active_baseline,
+                "active lot {batch} leaked"
+            );
+            eprintln!(
+                "HB-002 GetGuiResources active lot {batch}: {:?}",
+                resource_counts()
+            );
+        }
+        tray.remove();
+        drop(tray);
+        assert_eq!(
+            resource_counts(),
+            inactive_baseline,
+            "active tray did not release"
+        );
+
+        for batch in 0..3 {
+            for _ in 0..30 {
+                let tray = Win32Tray::new().expect("tray open/close cycle");
+                drop(tray);
+            }
+            assert_eq!(
+                resource_counts(),
+                inactive_baseline,
+                "open/close lot {batch} leaked"
+            );
+            eprintln!(
+                "HB-002 GetGuiResources open/close lot {batch}: {:?}",
+                resource_counts()
+            );
+        }
     }
 }
